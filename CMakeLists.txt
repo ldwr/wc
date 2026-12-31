@@ -6,6 +6,10 @@ set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "RelWithDebInfo" CACHE STRING "Build type" FORCE)
+endif()
+
 option(WC_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer when supported" OFF)
 
 add_library(wc_lib STATIC
@@ -23,6 +27,9 @@ add_library(wc_lib STATIC
     src/sema/builtins.c
     src/sema/sema.c
     src/sema/check_body.c
+    src/ir/wir_lower.c
+    src/ir/wir_verify.c
+    src/gen/c23.c
 )
 
 target_include_directories(wc_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -45,11 +52,15 @@ endif()
 
 add_executable(wc src/main.c)
 target_link_libraries(wc PRIVATE wc_lib)
+target_compile_definitions(wc PRIVATE WC_STD_DIR="${CMAKE_CURRENT_SOURCE_DIR}/std")
 
 enable_testing()
 
 add_executable(wc_tests tests/test_main.c)
 target_link_libraries(wc_tests PRIVATE wc_lib)
-target_compile_definitions(wc_tests PRIVATE WC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(wc_tests PRIVATE
+    WC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    WC_STD_DIR="${CMAKE_CURRENT_SOURCE_DIR}/std"
+)
 
 add_test(NAME wc_unit_and_frontend_tests COMMAND wc_tests)

@@ -35,8 +35,10 @@ void wc_sema_init(WcSemaCtx *ctx, WcSourceMgr *sources, WcDiagEngine *diags) {
     ctx->sources = sources;
     ctx->diags = diags;
     wc_type_ctx_init(&ctx->types, &ctx->arena);
+    wc_map_init(&ctx->method_map);
     wc_map_init(&ctx->expr_types);
     wc_map_init(&ctx->expr_defs);
+    wc_map_init(&ctx->expr_monos);
 
     // Reserve DefId 0 as WC_DEF_NONE
     ctx->def_cap = 64;
@@ -49,14 +51,17 @@ void wc_sema_init(WcSemaCtx *ctx, WcSourceMgr *sources, WcDiagEngine *diags) {
 void wc_sema_free(WcSemaCtx *ctx) {
     for (usize i = 0; i < ctx->module_count; i++) {
         free(ctx->modules[i]->symbols);
+        wc_map_free(&ctx->modules[i]->symbol_map);
         free(ctx->modules[i]->imports);
     }
     free(ctx->modules);
     free(ctx->defs);
     free(ctx->methods);
+    wc_map_free(&ctx->method_map);
     free(ctx->monos);
     wc_map_free(&ctx->expr_types);
     wc_map_free(&ctx->expr_defs);
+    wc_map_free(&ctx->expr_monos);
     wc_arena_free(&ctx->arena);
     memset(ctx, 0, sizeof(*ctx));
 }
@@ -77,6 +82,7 @@ WcSemModule *wc_sema_new_module(WcSemaCtx *ctx, WcStr name, WcStr dir_path, u32 
     mod->is_builtin = is_builtin;
     mod->indexed = is_builtin;
     mod->checked = is_builtin;
+    wc_map_init(&mod->symbol_map);
     ctx->modules[ctx->module_count++] = mod;
     return mod;
 }
@@ -114,6 +120,7 @@ WcSymbol *wc_sema_add_symbol(WcSemaCtx *ctx, WcSemModule *mod, WcSymKind kind, W
         mod->symbol_cap = nc;
     }
     mod->symbols[mod->symbol_count++] = sym;
+    wc_map_put(&mod->symbol_map, wc_str_hash(sym->name), sym);
     return sym;
 }
 
@@ -126,6 +133,10 @@ static void add_import_binding(WcSemModule *mod, WcStr local_name, WcSymbol *sym
     mod->imports[mod->import_count++] = (WcImportBinding){.local_name = local_name, .sym = sym};
 }
 
+static inline u64 method_key(WcDefId target_def_id, WcStr name) {
+    return ((u64)target_def_id * 1099511628211ULL) ^ wc_str_hash(name);
+}
+
 void wc_sema_add_method(WcSemaCtx *ctx, WcDefId target_def_id, WcSymbol *fn_sym, bool has_self,
                         bool self_is_ref, bool self_is_mut) {
     if (ctx->method_count >= ctx->method_cap) {
@@ -133,7 +144,8 @@ void wc_sema_add_method(WcSemaCtx *ctx, WcDefId target_def_id, WcSymbol *fn_sym,
         ctx->methods = (WcMethodEntry *)realloc(ctx->methods, nc * sizeof(WcMethodEntry));
         ctx->method_cap = nc;
     }
-    ctx->methods[ctx->method_count++] = (WcMethodEntry){
+    usize idx = ctx->method_count++;
+    ctx->methods[idx] = (WcMethodEntry){
         .target_def_id = target_def_id,
         .name = fn_sym->name,
         .sym = fn_sym,
@@ -141,10 +153,20 @@ void wc_sema_add_method(WcSemaCtx *ctx, WcDefId target_def_id, WcSymbol *fn_sym,
         .self_is_ref = self_is_ref,
         .self_is_mut = self_is_mut,
     };
+    wc_map_put(&ctx->method_map, method_key(target_def_id, fn_sym->name),
+               (void *)(uintptr_t)(idx + 1));
 }
 
 WcSymbol *wc_sema_find_in_module(const WcSemModule *mod, WcStr name) {
     if (mod == nullptr) return nullptr;
+    void *hit = nullptr;
+    if (wc_map_get(&mod->symbol_map, wc_str_hash(name), &hit)) {
+        WcSymbol *sym = (WcSymbol *)hit;
+        if (wc_str_eq(sym->name, name)) {
+            return sym;
+        }
+    }
+    // Fallback only on a 64-bit hash collision
     for (usize i = 0; i < mod->symbol_count; i++) {
         if (wc_str_eq(mod->symbols[i]->name, name)) {
             return mod->symbols[i];
@@ -163,6 +185,14 @@ WcSemModule *wc_sema_find_module(const WcSemaCtx *ctx, WcStr name) {
 }
 
 WcMethodEntry *wc_sema_find_method(const WcSemaCtx *ctx, WcDefId target_def_id, WcStr name) {
+    void *hit = nullptr;
+    if (wc_map_get(&ctx->method_map, method_key(target_def_id, name), &hit)) {
+        usize idx = (usize)(uintptr_t)hit - 1;
+        if (idx < ctx->method_count && ctx->methods[idx].target_def_id == target_def_id &&
+            wc_str_eq(ctx->methods[idx].name, name)) {
+            return &ctx->methods[idx];
+        }
+    }
     for (usize i = 0; i < ctx->method_count; i++) {
         if (ctx->methods[i].target_def_id == target_def_id &&
             wc_str_eq(ctx->methods[i].name, name)) {
@@ -172,8 +202,40 @@ WcMethodEntry *wc_sema_find_method(const WcSemaCtx *ctx, WcDefId target_def_id, 
     return nullptr;
 }
 
-void wc_sema_record_mono(WcSemaCtx *ctx, WcDefId def_id, WcSemType **args, usize arg_count,
-                         WcSemType *inst_type) {
+static bool type_has_param(const WcSemType *t) {
+    if (t == nullptr) return false;
+    switch (t->kind) {
+    case WC_TY_PARAM: return true;
+    case WC_TY_REF: return type_has_param(t->ref.inner);
+    case WC_TY_PTR: return type_has_param(t->ptr.inner);
+    case WC_TY_SLICE: return type_has_param(t->slice.elem);
+    case WC_TY_ARRAY: return type_has_param(t->array.elem);
+    case WC_TY_OPTION: return type_has_param(t->option.inner);
+    case WC_TY_ERROR_UNION:
+        return type_has_param(t->error_union.ok_type) || type_has_param(t->error_union.err_type);
+    case WC_TY_STRUCT:
+        for (usize i = 0; i < t->strukt.type_arg_count; i++) {
+            if (type_has_param(t->strukt.type_args[i])) return true;
+        }
+        return false;
+    case WC_TY_ENUM:
+        for (usize i = 0; i < t->enm.type_arg_count; i++) {
+            if (type_has_param(t->enm.type_args[i])) return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+usize wc_sema_record_mono(WcSemaCtx *ctx, WcDefId def_id, WcSemType **args, usize arg_count,
+                          WcSemType *inst_type) {
+    // Only record fully concrete instantiations (skip template-internal `Vec[T]`!)
+    for (usize i = 0; i < arg_count; i++) {
+        if (args[i] == nullptr || args[i]->kind == WC_TY_ERROR || type_has_param(args[i])) {
+            return SIZE_MAX;
+        }
+    }
     for (usize i = 0; i < ctx->mono_count; i++) {
         WcMonoInstance *m = &ctx->monos[i];
         if (m->generic_def_id != def_id || m->type_arg_count != arg_count) {
@@ -186,7 +248,7 @@ void wc_sema_record_mono(WcSemaCtx *ctx, WcDefId def_id, WcSemType **args, usize
                 break;
             }
         }
-        if (same) return;
+        if (same) return i;
     }
     if (ctx->mono_count >= ctx->mono_cap) {
         usize nc = ctx->mono_cap == 0 ? 16 : ctx->mono_cap * 2;
@@ -198,12 +260,14 @@ void wc_sema_record_mono(WcSemaCtx *ctx, WcDefId def_id, WcSemType **args, usize
         copied = WC_ARENA_ARRAY(&ctx->arena, WcSemType *, arg_count);
         memcpy(copied, args, arg_count * sizeof(WcSemType *));
     }
-    ctx->monos[ctx->mono_count++] = (WcMonoInstance){
+    usize idx = ctx->mono_count++;
+    ctx->monos[idx] = (WcMonoInstance){
         .generic_def_id = def_id,
         .type_args = copied,
         .type_arg_count = arg_count,
         .instantiated_type = inst_type,
     };
+    return idx;
 }
 
 void wc_sema_check_visibility(WcSemaCtx *ctx, const WcSemModule *from_mod, const WcSymbol *sym,
@@ -837,8 +901,9 @@ static void index_module(WcSemaCtx *ctx, WcSemModule *mod) {
         if (target_ty->kind == WC_TY_STRUCT) target_def = target_ty->strukt.def_id;
         else if (target_ty->kind == WC_TY_ENUM) target_def = target_ty->enm.def_id;
 
+        WcSemType *trait_ty = nullptr;
         if (item->impl_decl.trait_type != nullptr) {
-            (void)wc_sema_resolve_type(ctx, mod, item->impl_decl.trait_type, tparams);
+            trait_ty = wc_sema_resolve_type(ctx, mod, item->impl_decl.trait_type, tparams);
         }
 
         for (usize j = 0; j < item->impl_decl.item_count; j++) {
@@ -867,6 +932,36 @@ static void index_module(WcSemaCtx *ctx, WcSemModule *mod) {
                                               &self_ref, &self_mut);
             if (target_def != WC_DEF_NONE) {
                 wc_sema_add_method(ctx, target_def, msym, has_self, self_ref, self_mut);
+            }
+        }
+
+        // Validate trait impl conformance (all required trait methods present with matching arity)
+        if (trait_ty != nullptr && trait_ty->kind == WC_TY_TRAIT &&
+            trait_ty->trait.def_id != WC_DEF_NONE && target_def != WC_DEF_NONE) {
+            const WcSymbol *tsym = ctx->defs[trait_ty->trait.def_id];
+            if (tsym != nullptr && tsym->ast_item != nullptr &&
+                tsym->ast_item->kind == WC_ITEM_TRAIT) {
+                const WcItem *titem = tsym->ast_item;
+                for (usize m = 0; m < titem->trait_decl.method_count; m++) {
+                    const WcItem *req = titem->trait_decl.methods[m];
+                    if (req->kind != WC_ITEM_FN) continue;
+                    WcMethodEntry *impl_m =
+                        wc_sema_find_method(ctx, target_def, req->fn_decl.name);
+                    if (impl_m == nullptr) {
+                        wc_diag_emit(ctx->diags, WC_DIAG_ERROR, "W0217", item->span,
+                                     "missing method `%.*s` required by trait `%.*s`",
+                                     (int)req->fn_decl.name.len, req->fn_decl.name.data,
+                                     (int)tsym->name.len, tsym->name.data);
+                    } else if (impl_m->sym->type != nullptr &&
+                               impl_m->sym->type->fn.param_count != req->fn_decl.param_count) {
+                        wc_diag_emit(ctx->diags, WC_DIAG_ERROR, "W0217", impl_m->sym->span,
+                                     "method `%.*s` has %zu parameter(s), but trait `%.*s` "
+                                     "requires %zu",
+                                     (int)req->fn_decl.name.len, req->fn_decl.name.data,
+                                     impl_m->sym->type->fn.param_count, (int)tsym->name.len,
+                                     tsym->name.data, req->fn_decl.param_count);
+                    }
+                }
             }
         }
     }
@@ -933,6 +1028,17 @@ WcSymbol *wc_sema_get_expr_sym(const WcSemaCtx *ctx, const WcExpr *expr) {
     void *val = nullptr;
     if (wc_map_get(&ctx->expr_defs, (u64)(uintptr_t)expr, &val)) {
         return (WcSymbol *)val;
+    }
+    return nullptr;
+}
+
+const WcMonoInstance *wc_sema_get_expr_mono(const WcSemaCtx *ctx, const WcExpr *expr) {
+    void *val = nullptr;
+    if (wc_map_get(&ctx->expr_monos, (u64)(uintptr_t)expr, &val)) {
+        usize idx = (usize)(uintptr_t)val - 1;
+        if (idx < ctx->mono_count) {
+            return &ctx->monos[idx];
+        }
     }
     return nullptr;
 }

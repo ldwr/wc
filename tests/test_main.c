@@ -5,7 +5,10 @@
 #include "core/map.h"
 #include "diag/diag.h"
 #include "ast/ast.h"
+#include "core/fs.h"
 #include "fmt/fmt.h"
+#include "gen/c23.h"
+#include "ir/wir.h"
 #include "lex/lexer.h"
 #include "parse/parser.h"
 #include "sema/sema.h"
@@ -303,11 +306,11 @@ static void verify_sample_file(const char *rel_path) {
         g_tests_failed++;
     }
 
-    // Phase 2: Full semantic analysis must pass with 0 errors on every sample!
+    // Phase 2 & 3: Full semantic analysis + WIR lowering + WIR verifier + C23 emission!
     {
         WcSemaCtx sema;
         wc_sema_init(&sema, &mgr, &diags);
-        (void)wc_sema_check_module(&sema, mod1);
+        WcSemModule *sem_mod = wc_sema_check_module(&sema, mod1);
         if (diags.error_count > 0) {
             WcBuf err_buf;
             wc_buf_init(&err_buf);
@@ -315,6 +318,24 @@ static void verify_sample_file(const char *rel_path) {
             fprintf(stderr, "  FAIL: sema errors in %s:\n%s\n", rel_path, wc_buf_cstr(&err_buf));
             wc_buf_free(&err_buf);
             g_tests_failed++;
+        } else {
+            WcWirModule *wir = wc_wir_lower(&sema, sem_mod);
+            if (!wc_wir_verify(wir, &diags)) {
+                WcBuf err_buf;
+                wc_buf_init(&err_buf);
+                wc_diag_render_human(&diags, &err_buf);
+                fprintf(stderr, "  FAIL: WIR verify errors in %s:\n%s\n", rel_path,
+                        wc_buf_cstr(&err_buf));
+                wc_buf_free(&err_buf);
+                g_tests_failed++;
+            } else {
+                WcBuf c_out;
+                wc_buf_init(&c_out);
+                wc_c23_emit(wir, (WcC23Options){.emit_line_directives = true}, &c_out);
+                TEST_CHECK(c_out.len > 40);
+                wc_buf_free(&c_out);
+            }
+            wc_wir_module_free(wir);
         }
         wc_sema_free(&sema);
     }
@@ -620,10 +641,269 @@ static void test_sema_ownership_and_safety_negatives(void) {
     TEST_CHECK(check_snippet_expect_code(
         "fn f() { var unused = 42 }\n",
         "W0401", true, "\"replacement\":\"_\""));
+
+    // 14. Missing return path in non-void function -> W0216
+    TEST_CHECK(check_snippet_expect_code(
+        "fn maybeRet(c: bool) -> i64 { if c { return 1 } }\n",
+        "W0216", false, nullptr));
+
+    // 15. Trait impl missing required method -> W0217
+    TEST_CHECK(check_snippet_expect_code(
+        "trait Drawable { fn draw(&self) }\n"
+        "struct Circle { r: f64 }\n"
+        "impl Drawable for Circle {}\n",
+        "W0217", false, nullptr));
+
+    // 16. Cross-module private struct field access -> W0210
+    {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/tests/modules/field_priv_tmp.w", WC_SOURCE_DIR);
+        const char *bad_field =
+            "import helper\n"
+            "fn main() -> i64 {\n"
+            "    var b = helper::makeBox(10)\n"
+            "    return b.hidden\n"
+            "}\n";
+        WcSourceMgr mgr;
+        wc_source_mgr_init(&mgr);
+        u32 fid = wc_source_mgr_add(&mgr, wc_str_from_cstr(path), wc_str_from_cstr(bad_field));
+        WcArena arena;
+        wc_arena_init(&arena, 32 * 1024);
+        WcDiagEngine diags;
+        wc_diag_init(&diags, &mgr);
+        WcModule *mod = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+        WcSemaCtx sema;
+        wc_sema_init(&sema, &mgr, &diags);
+        (void)wc_sema_check_module(&sema, mod);
+        TEST_CHECK(diags.error_count == 1 && wc_str_eq_cstr(diags.items[0].code, "W0210"));
+        wc_sema_free(&sema);
+        wc_diag_free(&diags);
+        wc_arena_free(&arena);
+        wc_source_mgr_free(&mgr);
+    }
+}
+
+// --- Phase 3 End-to-End Native Compilation & Execution Tests ---
+
+static bool compile_and_run_w(const char *w_source, const char *tag, int expected_rc,
+                              const char *expected_stdout_substr) {
+    WcSourceMgr mgr;
+    wc_source_mgr_init(&mgr);
+    u32 fid = wc_source_mgr_add(&mgr, wc_str_from_cstr(tag), wc_str_from_cstr(w_source));
+
+    WcArena arena;
+    wc_arena_init(&arena, 64 * 1024);
+    WcDiagEngine diags;
+    wc_diag_init(&diags, &mgr);
+
+    WcModule *ast = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+    if (diags.error_count > 0) {
+        WcBuf e;
+        wc_buf_init(&e);
+        wc_diag_render_human(&diags, &e);
+        fprintf(stderr, "  FAIL(%s): parse error:\n%s\n", tag, wc_buf_cstr(&e));
+        wc_buf_free(&e);
+        wc_diag_free(&diags);
+        wc_arena_free(&arena);
+        wc_source_mgr_free(&mgr);
+        return false;
+    }
+
+    WcSemaCtx sema;
+    wc_sema_init(&sema, &mgr, &diags);
+    WcSemModule *sem_mod = wc_sema_check_module(&sema, ast);
+    if (diags.error_count > 0) {
+        WcBuf e;
+        wc_buf_init(&e);
+        wc_diag_render_human(&diags, &e);
+        fprintf(stderr, "  FAIL(%s): sema error:\n%s\n", tag, wc_buf_cstr(&e));
+        wc_buf_free(&e);
+        wc_sema_free(&sema);
+        wc_diag_free(&diags);
+        wc_arena_free(&arena);
+        wc_source_mgr_free(&mgr);
+        return false;
+    }
+
+    WcWirModule *wir = wc_wir_lower(&sema, sem_mod);
+    bool verified = wc_wir_verify(wir, &diags);
+    if (!verified) {
+        WcBuf e;
+        wc_buf_init(&e);
+        wc_diag_render_human(&diags, &e);
+        fprintf(stderr, "  FAIL(%s): WIR verify failed:\n%s\n", tag, wc_buf_cstr(&e));
+        wc_buf_free(&e);
+        wc_wir_module_free(wir);
+        wc_sema_free(&sema);
+        wc_diag_free(&diags);
+        wc_arena_free(&arena);
+        wc_source_mgr_free(&mgr);
+        return false;
+    }
+
+    WcBuf c_src;
+    wc_buf_init(&c_src);
+    wc_c23_emit(wir, (WcC23Options){.emit_line_directives = false}, &c_src);
+
+    char c_path[512], exe_path[512], out_path[512], cmd[1600];
+    snprintf(c_path, sizeof(c_path), "%s/build/wc_e2e_%s.c", WC_SOURCE_DIR, tag);
+    snprintf(exe_path, sizeof(exe_path), "%s/build/wc_e2e_%s.exe", WC_SOURCE_DIR, tag);
+    snprintf(out_path, sizeof(out_path), "%s/build/wc_e2e_%s.out", WC_SOURCE_DIR, tag);
+
+    bool ok = wc_write_file(c_path, c_src.data, c_src.len);
+    if (ok) {
+        ok = wc_c23_compile_exe(c_path, exe_path, WC_STD_DIR, 1);
+    }
+    if (!ok) {
+        fprintf(stderr, "  FAIL(%s): C23 compilation failed. Generated C:\n%s\n", tag,
+                wc_buf_cstr(&c_src));
+    } else {
+#ifdef _WIN32
+        snprintf(cmd, sizeof(cmd), "\"\"%s\" > \"%s\"\"", exe_path, out_path);
+#else
+        snprintf(cmd, sizeof(cmd), "\"%s\" > \"%s\"", exe_path, out_path);
+#endif
+        int rc = system(cmd);
+        if (rc != expected_rc) {
+            fprintf(stderr, "  FAIL(%s): expected exit code %d, got %d\n", tag, expected_rc, rc);
+            ok = false;
+        } else if (expected_stdout_substr != nullptr) {
+            char *captured = nullptr;
+            usize clen = 0;
+            if (!wc_read_file(out_path, &captured, &clen)) {
+                fprintf(stderr, "  FAIL(%s): could not read stdout file\n", tag);
+                ok = false;
+            } else {
+                // Normalize CRLF -> LF for cross-platform output comparison
+                usize w = 0;
+                for (usize r = 0; r < clen; r++) {
+                    if (captured[r] != '\r') captured[w++] = captured[r];
+                }
+                captured[w] = '\0';
+                if (strstr(captured, expected_stdout_substr) == nullptr) {
+                    fprintf(stderr, "  FAIL(%s): stdout missing '%s'; got:\n%s\n", tag,
+                            expected_stdout_substr, captured);
+                    ok = false;
+                }
+            }
+            free(captured);
+        }
+    }
+
+    remove(c_path);
+    remove(exe_path);
+    remove(out_path);
+    wc_buf_free(&c_src);
+    wc_wir_module_free(wir);
+    wc_sema_free(&sema);
+    wc_diag_free(&diags);
+    wc_arena_free(&arena);
+    wc_source_mgr_free(&mgr);
+    return ok;
+}
+
+static void test_e2e_native_execution(void) {
+    // 1. Hello World (`fn main() -> !`, `io::print`, `return ok`)
+    TEST_CHECK(compile_and_run_w(
+        "import std::io\n"
+        "fn main() -> ! {\n"
+        "    io::print(\"Hello, World.\")\n"
+        "    return ok\n"
+        "}\n",
+        "hello", 0, "Hello, World."));
+
+    // 2. Structs, Rust-style `impl`, `&mut self` (with `restrict`), string interpolation & loops
+    TEST_CHECK(compile_and_run_w(
+        "import std::io\n"
+        "struct Counter { val: i64 }\n"
+        "impl Counter {\n"
+        "    fn new(start: i64) -> Counter { return Counter { val: start } }\n"
+        "    fn add(&mut self, n: i64) { self.val += n }\n"
+        "    fn get(&self) -> i64 { return self.val }\n"
+        "}\n"
+        "fn main() -> ! {\n"
+        "    var mut c = Counter::new(10)\n"
+        "    for i in 1..=5 { c.add(i) }\n"
+        "    var total = c.get()\n"
+        "    io::print(\"total={total}\")\n"
+        "    return ok\n"
+        "}\n",
+        "counter_impl", 0, "total=25"));
+
+    // 3. LIFO `defer`, `errdefer` (runs ONLY on error), `?` propagation, and `catch |e|`
+    TEST_CHECK(compile_and_run_w(
+        "import std::io\n"
+        "enum MyErr { Boom }\n"
+        "fn failing() -> i64!MyErr {\n"
+        "    defer io::print(\"D1\")\n"
+        "    errdefer io::print(\"E1\")\n"
+        "    return err(MyErr::Boom)\n"
+        "}\n"
+        "fn succeeding() -> i64!MyErr {\n"
+        "    defer io::print(\"D2\")\n"
+        "    errdefer io::print(\"SHOULD_NOT_RUN\")\n"
+        "    return 77\n"
+        "}\n"
+        "fn main() -> ! {\n"
+        "    var a = failing() catch |_e| 10\n"
+        "    var b = succeeding() catch |_e| 0\n"
+        "    io::print(\"sum={a + b}\")\n"
+        "    return ok\n"
+        "}\n",
+        "defer_err", 0, "E1\nD1\nD2\nsum=87"));
+
+    // 4. Tagged `enum` + `match` payload extraction + wrapping arithmetic (`+%`) + Arena
+    TEST_CHECK(compile_and_run_w(
+        "import std::io\n"
+        "import std::mem\n"
+        "enum Expr { Num(i64), Add(i64, i64) }\n"
+        "fn eval(e: Expr) -> i64 {\n"
+        "    return match e {\n"
+        "        Expr::Num(n) => n,\n"
+        "        Expr::Add(a, b) => a + b,\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> ! {\n"
+        "    var mut arena = mem::Arena::new()\n"
+        "    defer arena.free()\n"
+        "    var r = eval(Expr::Add(20, 22))\n"
+        "    var wrap: u8 = 250\n"
+        "    var w = wrap +% 10\n"
+        "    io::print(\"eval={r} wrap={w}\")\n"
+        "    return ok\n"
+        "}\n",
+        "enum_match_wrap", 0, "eval=42 wrap=4"));
+
+    // 5. Monomorphized generics (`swap[i64]`, `swap[f64]`, `Box[i64]`, `Box[f64]`) + ring-buf fmt loop!
+    TEST_CHECK(compile_and_run_w(
+        "import std::io\n"
+        "struct Box[T] { val: T }\n"
+        "fn swap[T](a: &mut T, b: &mut T) {\n"
+        "    var tmp = *a\n"
+        "    *a = *b\n"
+        "    *b = tmp\n"
+        "}\n"
+        "fn main() -> ! {\n"
+        "    var mut x: i64 = 10\n"
+        "    var mut y: i64 = 20\n"
+        "    swap(&mut x, &mut y)\n"
+        "    var mut p: f64 = 1.5\n"
+        "    var mut q: f64 = 2.5\n"
+        "    swap(&mut p, &mut q)\n"
+        "    var bi = Box[i64] { val: x }\n"
+        "    var bf = Box[f64] { val: p }\n"
+        "    var mut last = \"\"\n"
+        "    for i in 0..2000 {\n"
+        "        last = \"i={i} bi={bi.val} bf={bf.val}\"\n"
+        "    }\n"
+        "    io::print(last)\n"
+        "    return ok\n"
+        "}\n",
+        "mono_generics_fmt", 0, "i=1999 bi=20 bf=2.5"));
 }
 
 int main(void) {
-    printf("Running wc Phase 0, Phase 1 & Phase 2 tests...\n");
+    printf("Running wc Phase 0, Phase 1, Phase 2 & Phase 3 tests...\n");
     RUN_TEST(test_arena_basic);
     RUN_TEST(test_interner_basic);
     RUN_TEST(test_map_basic);
@@ -635,6 +915,7 @@ int main(void) {
     RUN_TEST(test_sema_modules_and_visibility);
     RUN_TEST(test_sema_generics_and_mono);
     RUN_TEST(test_sema_ownership_and_safety_negatives);
+    RUN_TEST(test_e2e_native_execution);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "\nFAILED: %d failure(s) across %d test(s).\n", g_tests_failed, g_tests_run);

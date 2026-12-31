@@ -651,8 +651,12 @@ static WcSemType *check_call(WcFnChecker *fc, const WcExpr *e) {
                                                     fc->tparams);
                 }
                 fn_ty = wc_ty_subst(tc, fn_ty, gargs, callee->path.generic_arg_count);
-                wc_sema_record_mono(fc->ctx, psym->def_id, gargs, callee->path.generic_arg_count,
-                                    fn_ty);
+                usize midx = wc_sema_record_mono(fc->ctx, psym->def_id, gargs,
+                                                 callee->path.generic_arg_count, fn_ty);
+                if (midx != SIZE_MAX) {
+                    wc_map_put(&fc->ctx->expr_monos, (u64)(uintptr_t)e,
+                               (void *)(uintptr_t)(midx + 1));
+                }
             } else if (psym->generic_param_count > 0) {
                 // Infer generic args from call arguments!
                 WcSemType **inferred =
@@ -669,8 +673,12 @@ static WcSemType *check_call(WcFnChecker *fc, const WcExpr *e) {
                     }
                 }
                 fn_ty = wc_ty_subst(tc, fn_ty, inferred, psym->generic_param_count);
-                wc_sema_record_mono(fc->ctx, psym->def_id, inferred, psym->generic_param_count,
-                                    fn_ty);
+                usize midx = wc_sema_record_mono(fc->ctx, psym->def_id, inferred,
+                                                 psym->generic_param_count, fn_ty);
+                if (midx != SIZE_MAX) {
+                    wc_map_put(&fc->ctx->expr_monos, (u64)(uintptr_t)e,
+                               (void *)(uintptr_t)(midx + 1));
+                }
                 if (e->call.arg_count != fn_ty->fn.param_count) {
                     emit_err(fc, "W0207", e->span, "function `%.*s` expects %zu argument(s), found %zu",
                              (int)psym->name.len, psym->name.data, fn_ty->fn.param_count,
@@ -1147,8 +1155,18 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
         }
         if (base->kind == WC_TY_STRUCT) {
             bool found = false;
+            const WcSymbol *owner_sym =
+                (base->strukt.def_id != WC_DEF_NONE && base->strukt.def_id < fc->ctx->def_count)
+                    ? fc->ctx->defs[base->strukt.def_id]
+                    : nullptr;
             for (usize i = 0; i < base->strukt.field_count; i++) {
                 if (wc_str_eq(base->strukt.fields[i].name, fname)) {
+                    if (owner_sym != nullptr && !owner_sym->is_builtin &&
+                        owner_sym->module_id != fc->mod->id && !base->strukt.fields[i].is_pub) {
+                        emit_err(fc, "W0210", e->span, "field `%.*s` of struct `%s` is private",
+                                 (int)fname.len, fname.data,
+                                 wc_ty_to_arena_cstr(&fc->ctx->arena, base));
+                    }
                     result = base->strukt.fields[i].type;
                     found = true;
                     break;
@@ -1809,6 +1827,42 @@ static WcSemType *check_block(WcFnChecker *fc, const WcBlock *b, WcSemType *expe
     return last_ty;
 }
 
+static bool block_always_returns(const WcBlock *b);
+
+static bool expr_always_returns(const WcExpr *e) {
+    if (e == nullptr) return false;
+    switch (e->kind) {
+    case WC_EXPR_RETURN:
+        return true;
+    case WC_EXPR_GROUP:
+        return expr_always_returns(e->group.inner);
+    case WC_EXPR_BLOCK:
+    case WC_EXPR_UNSAFE_BLOCK:
+        return block_always_returns(&e->block);
+    case WC_EXPR_IF:
+        return e->if_expr.else_branch != nullptr &&
+               block_always_returns(&e->if_expr.then_block) &&
+               expr_always_returns(e->if_expr.else_branch);
+    case WC_EXPR_MATCH:
+        if (e->match_expr.arm_count == 0) return false;
+        for (usize i = 0; i < e->match_expr.arm_count; i++) {
+            if (!expr_always_returns(e->match_expr.arms[i].body)) return false;
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool block_always_returns(const WcBlock *b) {
+    for (usize i = 0; i < b->stmt_count; i++) {
+        const WcStmt *s = b->stmts[i];
+        if (s->kind == WC_STMT_RETURN) return true;
+        if (s->kind == WC_STMT_EXPR && expr_always_returns(s->expr_stmt.expr)) return true;
+    }
+    return false;
+}
+
 void wc_sema_check_fn_body(WcSemaCtx *ctx, WcSemModule *mod, const WcItem *fn_item,
                            WcSemType *fn_type, WcSemType *self_type, WcTypeParamScope tparams,
                            WcStr sym_name) {
@@ -1832,6 +1886,16 @@ void wc_sema_check_fn_body(WcSemaCtx *ctx, WcSemModule *mod, const WcItem *fn_it
 
     (void)check_block(&fc, &fn_item->fn_decl.body, nullptr);
     pop_scope(&fc);
+
+    if (fc.ret_type != nullptr && fc.ret_type->kind != WC_TY_VOID &&
+        fc.ret_type->kind != WC_TY_NEVER && fc.ret_type->kind != WC_TY_ERROR &&
+        !block_always_returns(&fn_item->fn_decl.body)) {
+        emit_err(&fc, "W0216", fn_item->span,
+                 "not all control paths in `%.*s` return a value of type `%s`",
+                 (int)fn_item->fn_decl.name.len, fn_item->fn_decl.name.data,
+                 wc_ty_to_arena_cstr(&ctx->arena, fc.ret_type));
+    }
+
     free(fc.locals);
 }
 

@@ -63,6 +63,7 @@ struct WcSemModule {
     WcSymbol **symbols;
     usize symbol_count;
     usize symbol_cap;
+    WcMap symbol_map; // hash(name) -> WcSymbol* (O(1) fast path)
 
     WcImportBinding *imports;
     usize import_count;
@@ -93,6 +94,7 @@ typedef struct WcSemaCtx {
     WcMethodEntry *methods;
     usize method_count;
     usize method_cap;
+    WcMap method_map; // hash(target_def_id, name) -> (index + 1)
 
     WcMonoInstance *monos;
     usize mono_count;
@@ -101,6 +103,7 @@ typedef struct WcSemaCtx {
     // Side-tables keyed by AST pointer (u64) for Phase 3 WIR & Phase 4 queries:
     WcMap expr_types; // const WcExpr* -> WcSemType*
     WcMap expr_defs;  // const WcExpr* -> WcSymbol*
+    WcMap expr_monos; // const WcExpr* -> (mono_idx + 1) for generic call sites
 
     // Builtin commonly-referenced types
     WcSemType *t_string;
@@ -128,8 +131,8 @@ void wc_sema_add_method(WcSemaCtx *ctx, WcDefId target_def_id, WcSymbol *fn_sym,
 WcSymbol *wc_sema_find_in_module(const WcSemModule *mod, WcStr name);
 WcSemModule *wc_sema_find_module(const WcSemaCtx *ctx, WcStr name);
 WcMethodEntry *wc_sema_find_method(const WcSemaCtx *ctx, WcDefId target_def_id, WcStr name);
-void wc_sema_record_mono(WcSemaCtx *ctx, WcDefId def_id, WcSemType **args, usize arg_count,
-                         WcSemType *inst_type);
+usize wc_sema_record_mono(WcSemaCtx *ctx, WcDefId def_id, WcSemType **args, usize arg_count,
+                          WcSemType *inst_type);
 
 // Main entry point: runs module/import resolution, type checking, generics, and ownership checks.
 WcSemModule *wc_sema_check_module(WcSemaCtx *ctx, const WcModule *ast_mod);
@@ -137,5 +140,6 @@ WcSemModule *wc_sema_check_module(WcSemaCtx *ctx, const WcModule *ast_mod);
 // Query helpers (used by Phase 3 WIR, Phase 4 queries, and tests).
 WcSemType *wc_sema_get_expr_type(const WcSemaCtx *ctx, const WcExpr *expr);
 WcSymbol *wc_sema_get_expr_sym(const WcSemaCtx *ctx, const WcExpr *expr);
+const WcMonoInstance *wc_sema_get_expr_mono(const WcSemaCtx *ctx, const WcExpr *expr);
 
 #endif // WC_SEMA_SEMA_H
