@@ -1,6 +1,6 @@
 import std::io
 import std::fs
-import std::mem::Arena
+import std::mem::{Arena, Allocator}
 
 pub struct MatchResult {
     pub line_num: usize,
@@ -14,7 +14,7 @@ fn searchLine(line: str, needle: str) -> bool {
     return line.contains(needle)
 }
 
-fn grepFile(alloc: &mut mem::Allocator, path: str, needle: str) -> usize! {
+fn grepFile(alloc: &mut Allocator, path: str, needle: str) -> usize! {
     var mut file = fs::open(path)?
     defer file.close()
 

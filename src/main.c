@@ -6,6 +6,7 @@
 #include "fmt/fmt.h"
 #include "lex/lexer.h"
 #include "parse/parser.h"
+#include "sema/sema.h"
 
 static void print_usage(void) {
     printf("wc %s - The W programming language compiler\n\n", WC_VERSION);
@@ -142,7 +143,13 @@ static int cmd_check(const char *path, bool json) {
     wc_diag_init(&diags, &sources);
 
     const WcSourceFile *file = wc_source_mgr_get(&sources, file_id);
-    (void)wc_parse_file(&ast_arena, file, &diags);
+    WcModule *mod = wc_parse_file(&ast_arena, file, &diags);
+    if (diags.error_count == 0) {
+        WcSemaCtx sema;
+        wc_sema_init(&sema, &sources, &diags);
+        (void)wc_sema_check_module(&sema, mod);
+        wc_sema_free(&sema);
+    }
 
     WcBuf out;
     wc_buf_init(&out);

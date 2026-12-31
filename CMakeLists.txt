@@ -19,6 +19,10 @@ add_library(wc_lib STATIC
     src/ast/ast_json.c
     src/parse/parser.c
     src/fmt/fmt.c
+    src/sema/types.c
+    src/sema/builtins.c
+    src/sema/sema.c
+    src/sema/check_body.c
 )
 
 target_include_directories(wc_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

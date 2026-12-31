@@ -8,6 +8,7 @@
 #include "fmt/fmt.h"
 #include "lex/lexer.h"
 #include "parse/parser.h"
+#include "sema/sema.h"
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -302,6 +303,22 @@ static void verify_sample_file(const char *rel_path) {
         g_tests_failed++;
     }
 
+    // Phase 2: Full semantic analysis must pass with 0 errors on every sample!
+    {
+        WcSemaCtx sema;
+        wc_sema_init(&sema, &mgr, &diags);
+        (void)wc_sema_check_module(&sema, mod1);
+        if (diags.error_count > 0) {
+            WcBuf err_buf;
+            wc_buf_init(&err_buf);
+            wc_diag_render_human(&diags, &err_buf);
+            fprintf(stderr, "  FAIL: sema errors in %s:\n%s\n", rel_path, wc_buf_cstr(&err_buf));
+            wc_buf_free(&err_buf);
+            g_tests_failed++;
+        }
+        wc_sema_free(&sema);
+    }
+
     wc_buf_free(&fmt1);
     wc_buf_free(&fmt2);
 
@@ -374,8 +391,239 @@ static void test_error_recovery_invalid_files(void) {
     }
 }
 
+// --- Phase 2 Semantic & Ownership Tests ---
+
+static bool check_snippet_expect_code(const char *src, const char *expected_code,
+                                      bool expect_fixit, const char *fixit_substr) {
+    WcSourceMgr mgr;
+    wc_source_mgr_init(&mgr);
+    u32 fid = wc_source_mgr_add(&mgr, WC_STR_LIT("snippet.w"), wc_str_from_cstr(src));
+
+    WcArena arena;
+    wc_arena_init(&arena, 32 * 1024);
+    WcDiagEngine diags;
+    wc_diag_init(&diags, &mgr);
+
+    WcModule *mod = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+    WcSemaCtx sema;
+    wc_sema_init(&sema, &mgr, &diags);
+    (void)wc_sema_check_module(&sema, mod);
+
+    bool found_code = false;
+    bool found_fixit = !expect_fixit;
+    for (usize i = 0; i < diags.count; i++) {
+        if (wc_str_eq_cstr(diags.items[i].code, expected_code)) {
+            found_code = true;
+            if (expect_fixit && diags.items[i].fixit_count > 0) {
+                WcBuf j;
+                wc_buf_init(&j);
+                wc_diag_render_json(&diags, &j);
+                if (fixit_substr == nullptr || strstr(wc_buf_cstr(&j), fixit_substr) != nullptr) {
+                    found_fixit = true;
+                }
+                wc_buf_free(&j);
+            }
+        }
+    }
+
+    if (!found_code || !found_fixit) {
+        WcBuf out;
+        wc_buf_init(&out);
+        wc_diag_render_human(&diags, &out);
+        fprintf(stderr, "  FAIL: expected code %s (fixit=%d) on snippet, got:\n%s\n",
+                expected_code, (int)expect_fixit, wc_buf_cstr(&out));
+        wc_buf_free(&out);
+    }
+
+    wc_sema_free(&sema);
+    wc_diag_free(&diags);
+    wc_arena_free(&arena);
+    wc_source_mgr_free(&mgr);
+    return found_code && found_fixit;
+}
+
+static void test_sema_modules_and_visibility(void) {
+    // 1. Valid cross-module `pub` call
+    {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/tests/modules/main_ok.w", WC_SOURCE_DIR);
+        WcSourceMgr mgr;
+        wc_source_mgr_init(&mgr);
+        u32 fid = 0;
+        TEST_CHECK(wc_source_mgr_load(&mgr, path, &fid));
+        WcArena arena;
+        wc_arena_init(&arena, 32 * 1024);
+        WcDiagEngine diags;
+        wc_diag_init(&diags, &mgr);
+        WcModule *mod = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+        WcSemaCtx sema;
+        wc_sema_init(&sema, &mgr, &diags);
+        (void)wc_sema_check_module(&sema, mod);
+        TEST_CHECK(diags.error_count == 0);
+        wc_sema_free(&sema);
+        wc_diag_free(&diags);
+        wc_arena_free(&arena);
+        wc_source_mgr_free(&mgr);
+    }
+
+    // 2. Private cross-module call -> W0210 + `pub ` fix-it!
+    {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/tests/modules/main_private_err.w", WC_SOURCE_DIR);
+        WcSourceMgr mgr;
+        wc_source_mgr_init(&mgr);
+        u32 fid = 0;
+        TEST_CHECK(wc_source_mgr_load(&mgr, path, &fid));
+        WcArena arena;
+        wc_arena_init(&arena, 32 * 1024);
+        WcDiagEngine diags;
+        wc_diag_init(&diags, &mgr);
+        WcModule *mod = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+        WcSemaCtx sema;
+        wc_sema_init(&sema, &mgr, &diags);
+        (void)wc_sema_check_module(&sema, mod);
+        TEST_CHECK(diags.error_count == 1);
+        TEST_CHECK(wc_str_eq_cstr(diags.items[0].code, "W0210"));
+        TEST_CHECK(diags.items[0].fixit_count == 1);
+        wc_sema_free(&sema);
+        wc_diag_free(&diags);
+        wc_arena_free(&arena);
+        wc_source_mgr_free(&mgr);
+    }
+}
+
+static void test_sema_generics_and_mono(void) {
+    const char *src =
+        "pub struct Box[T] { val: T }\n"
+        "pub fn swap[T](a: &mut T, b: &mut T) {\n"
+        "    var tmp = *a\n"
+        "    *a = *b\n"
+        "    *b = tmp\n"
+        "}\n"
+        "fn main() {\n"
+        "    var mut x: i64 = 1\n"
+        "    var mut y: i64 = 2\n"
+        "    swap(&mut x, &mut y)\n"
+        "    var b = Box[i64] { val: x }\n"
+        "    var _z = b.val\n"
+        "}\n";
+    WcSourceMgr mgr;
+    wc_source_mgr_init(&mgr);
+    u32 fid = wc_source_mgr_add(&mgr, WC_STR_LIT("gen.w"), wc_str_from_cstr(src));
+    WcArena arena;
+    wc_arena_init(&arena, 32 * 1024);
+    WcDiagEngine diags;
+    wc_diag_init(&diags, &mgr);
+    WcModule *mod = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+    WcSemaCtx sema;
+    wc_sema_init(&sema, &mgr, &diags);
+    (void)wc_sema_check_module(&sema, mod);
+
+    TEST_CHECK(diags.error_count == 0);
+    // Both `swap[i64]` (inferred) and `Box[i64]` (explicit) recorded in monomorphization table!
+    TEST_CHECK(sema.mono_count >= 2);
+
+    wc_sema_free(&sema);
+    wc_diag_free(&diags);
+    wc_arena_free(&arena);
+    wc_source_mgr_free(&mgr);
+}
+
+static void test_sema_ownership_and_safety_negatives(void) {
+    // 1. Use of uninitialized variable -> W0301
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f() -> i64 { var x: i64\n return x }\n",
+        "W0301", false, nullptr));
+
+    // 2. Assign to immutable variable -> W0302 + `var mut` fix-it
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f() { var x = 1\n x = 2 }\n",
+        "W0302", true, "\"replacement\":\"var mut\""));
+
+    // 3. Mutable borrow of immutable variable -> W0302 + `var mut` fix-it
+    TEST_CHECK(check_snippet_expect_code(
+        "fn bump(p: &mut i64) { *p += 1 }\n"
+        "fn f() { var x = 1\n bump(&mut x) }\n",
+        "W0302", true, "\"replacement\":\"var mut\""));
+
+    // 4. Use-after-move on owned non-copy type (`Arena`) -> W0304
+    TEST_CHECK(check_snippet_expect_code(
+        "import std::mem\n"
+        "fn consume(a: mem::Arena) { var _x = a }\n"
+        "fn f() {\n"
+        "    var a = mem::Arena::new()\n"
+        "    consume(a)\n"
+        "    consume(a)\n"
+        "}\n",
+        "W0304", false, nullptr));
+
+    // 5. Lexical borrow conflict (&x active while taking &mut x) -> W0305
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f() {\n"
+        "    var mut x = 10\n"
+        "    var r = &x\n"
+        "    var m = &mut x\n"
+        "    var _a = *r + *m\n"
+        "}\n",
+        "W0305", false, nullptr));
+
+    // 6. Same-call mutable alias conflict (`swap(&mut a, &mut a)`) -> W0305
+    TEST_CHECK(check_snippet_expect_code(
+        "fn swap[T](a: &mut T, b: &mut T) { var t = *a\n *a = *b\n *b = t }\n"
+        "fn f() { var mut a = 1\n swap(&mut a, &mut a) }\n",
+        "W0305", false, nullptr));
+
+    // 7. Escaping reference to local stack variable -> W0306
+    TEST_CHECK(check_snippet_expect_code(
+        "fn badRef() -> &i64 { var x = 42\n return &x }\n",
+        "W0306", false, nullptr));
+
+    // 8. Non-exhaustive `match` on enum -> W0214
+    TEST_CHECK(check_snippet_expect_code(
+        "enum Color { Red, Green, Blue }\n"
+        "fn f(c: Color) -> i64 {\n"
+        "    return match c { Color::Red => 1, Color::Green => 2 }\n"
+        "}\n",
+        "W0214", false, nullptr));
+
+    // 9. Unhandled error union statement -> W0308 + `?` fix-it
+    TEST_CHECK(check_snippet_expect_code(
+        "import std::io\n"
+        "fn f() -> ! { io::write(\"hi\")\n return ok }\n",
+        "W0308", true, "\"replacement\":\"?\""));
+
+    // 10. `?` and `errdefer` in non-fallible function -> W0307, W0309
+    TEST_CHECK(check_snippet_expect_code(
+        "import std::io\n"
+        "fn f() { io::write(\"hi\")? }\n",
+        "W0307", false, nullptr));
+    TEST_CHECK(check_snippet_expect_code(
+        "import std::io\n"
+        "fn f() { errdefer io::print(\"oops\") }\n",
+        "W0309", false, nullptr));
+
+    // 11. Raw pointer deref & extern call outside `unsafe` -> W0310
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f(p: *u8) -> u8 { return *p }\n",
+        "W0310", false, nullptr));
+    TEST_CHECK(check_snippet_expect_code(
+        "extern \"C\" fn malloc(n: usize) -> *mut u8\n"
+        "fn f() { var _p = malloc(16) }\n",
+        "W0310", false, nullptr));
+
+    // 12. Non-boolean `if` condition -> W0205
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f(x: i64) { if x { return } }\n",
+        "W0205", false, nullptr));
+
+    // 13. Unused variable warning -> W0401 + `_` fix-it
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f() { var unused = 42 }\n",
+        "W0401", true, "\"replacement\":\"_\""));
+}
+
 int main(void) {
-    printf("Running wc Phase 0 & Phase 1 tests...\n");
+    printf("Running wc Phase 0, Phase 1 & Phase 2 tests...\n");
     RUN_TEST(test_arena_basic);
     RUN_TEST(test_interner_basic);
     RUN_TEST(test_map_basic);
@@ -384,6 +632,9 @@ int main(void) {
     RUN_TEST(test_lexer_interpolation_and_ops);
     RUN_TEST(test_all_sample_programs);
     RUN_TEST(test_error_recovery_invalid_files);
+    RUN_TEST(test_sema_modules_and_visibility);
+    RUN_TEST(test_sema_generics_and_mono);
+    RUN_TEST(test_sema_ownership_and_safety_negatives);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "\nFAILED: %d failure(s) across %d test(s).\n", g_tests_failed, g_tests_run);
