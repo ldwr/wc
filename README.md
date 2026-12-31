@@ -13,6 +13,6 @@ W is a multi-paradigm systems language designed for high performance and eleganc
 
 # linux:
 
-chmod +x build.sh
+chmod +x tools/build.sh
 ./tools/build.sh
 ```
