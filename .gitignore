@@ -1,0 +1,8 @@
+internal/
+build/
+*.exe
+*.obj
+*.o
+*.a
+*.so
+*.d
