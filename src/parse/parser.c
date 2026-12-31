@@ -621,6 +621,9 @@ static WcExpr *parse_match_expr(WcParser *p) {
         match_tok(p, WC_TOK_COMMA);
         if (p->pos == before) {
             sync_stmt(p);
+            if (p->pos == before && !at_eof(p)) {
+                advance(p);
+            }
         }
     }
     expect(p, WC_TOK_RBRACE, "W0106");
@@ -646,6 +649,7 @@ static WcExpr *parse_interp_str(WcParser *p) {
     WC_VEC_PUSH(&parts, first_part);
 
     for (;;) {
+        usize before = p->pos;
         WcExpr *inner = parse_expr(p);
         WC_VEC_PUSH(&exprs, inner);
 
@@ -656,6 +660,9 @@ static WcExpr *parse_interp_str(WcParser *p) {
                 mid_part = (WcStr){.data = mid->text.data + 1, .len = mid->text.len - 2};
             }
             WC_VEC_PUSH(&parts, mid_part);
+            if (p->pos == before && !at_eof(p)) {
+                advance(p);
+            }
             continue;
         }
         if (check(p, WC_TOK_STR_END)) {
@@ -1342,6 +1349,9 @@ static WcBlock parse_block(WcParser *p) {
         match_tok(p, WC_TOK_SEMI);
         if (p->pos == before) {
             sync_stmt(p);
+            if (p->pos == before && !at_eof(p)) {
+                advance(p);
+            }
         }
     }
 
@@ -1564,17 +1574,19 @@ static WcItem *parse_struct_item(WcParser *p, WcSpan start, bool is_pub, WcStr d
     expect(p, WC_TOK_LBRACE, "W0106");
     WC_VEC(WcStructField) fields = WC_VEC_INIT;
     while (!at_eof(p) && !check(p, WC_TOK_RBRACE)) {
+        usize before = p->pos;
         WcStr fdoc = collect_doc_comments(p);
         if (check(p, WC_TOK_RBRACE)) {
             break;
         }
         WcSpan fstart = cur(p)->span;
-        usize before = p->pos;
         bool fpub = match_tok(p, WC_TOK_KW_PUB);
         WcStr fname;
         if (!expect_ident(p, &fname)) {
             sync_stmt(p);
-            if (p->pos == before && !at_eof(p)) advance(p);
+            if (p->pos == before && !at_eof(p)) {
+                advance(p);
+            }
             continue;
         }
         expect(p, WC_TOK_COLON, "W0113");
@@ -1588,6 +1600,9 @@ static WcItem *parse_struct_item(WcParser *p, WcSpan start, bool is_pub, WcStr d
         };
         WC_VEC_PUSH(&fields, f);
         match_tok(p, WC_TOK_COMMA);
+        if (p->pos == before && !at_eof(p)) {
+            advance(p);
+        }
     }
     expect(p, WC_TOK_RBRACE, "W0106");
 
@@ -1619,6 +1634,7 @@ static WcItem *parse_enum_item(WcParser *p, WcSpan start, bool is_pub, WcStr doc
     expect(p, WC_TOK_LBRACE, "W0106");
     WC_VEC(WcEnumVariant) variants = WC_VEC_INIT;
     while (!at_eof(p) && !check(p, WC_TOK_RBRACE)) {
+        usize before = p->pos;
         WcStr vdoc = collect_doc_comments(p);
         if (check(p, WC_TOK_RBRACE)) {
             break;
@@ -1627,6 +1643,9 @@ static WcItem *parse_enum_item(WcParser *p, WcSpan start, bool is_pub, WcStr doc
         WcStr vname;
         if (!expect_ident(p, &vname)) {
             sync_stmt(p);
+            if (p->pos == before && !at_eof(p)) {
+                advance(p);
+            }
             continue;
         }
         WcEnumVariant v = {.doc = vdoc, .name = vname};
@@ -1644,10 +1663,14 @@ static WcItem *parse_enum_item(WcParser *p, WcSpan start, bool is_pub, WcStr doc
         } else if (!cur(p)->newline_before && match_tok(p, WC_TOK_LBRACE)) {
             WC_VEC(WcStructField) sfields = WC_VEC_INIT;
             while (!at_eof(p) && !check(p, WC_TOK_RBRACE)) {
+                usize fbefore = p->pos;
                 WcSpan fs = cur(p)->span;
                 WcStr fn_name;
                 if (!expect_ident(p, &fn_name)) {
                     sync_stmt(p);
+                    if (p->pos == fbefore && !at_eof(p)) {
+                        advance(p);
+                    }
                     continue;
                 }
                 expect(p, WC_TOK_COLON, "W0113");
@@ -1660,6 +1683,9 @@ static WcItem *parse_enum_item(WcParser *p, WcSpan start, bool is_pub, WcStr doc
                                           .type = ft,
                                       }));
                 match_tok(p, WC_TOK_COMMA);
+                if (p->pos == fbefore && !at_eof(p)) {
+                    advance(p);
+                }
             }
             expect(p, WC_TOK_RBRACE, "W0106");
             WC_VEC_TO_ARENA(p->arena, &sfields, WcStructField, v.struct_fields,
@@ -1671,6 +1697,9 @@ static WcItem *parse_enum_item(WcParser *p, WcSpan start, bool is_pub, WcStr doc
         v.span = span_join(vstart, prev_span(p));
         WC_VEC_PUSH(&variants, v);
         match_tok(p, WC_TOK_COMMA);
+        if (p->pos == before && !at_eof(p)) {
+            advance(p);
+        }
     }
     expect(p, WC_TOK_RBRACE, "W0106");
 
@@ -1702,6 +1731,7 @@ static WcItem *parse_trait_item(WcParser *p, WcSpan start, bool is_pub, WcStr do
     expect(p, WC_TOK_LBRACE, "W0106");
     WC_VEC(WcItem *) methods = WC_VEC_INIT;
     while (!at_eof(p) && !check(p, WC_TOK_RBRACE)) {
+        usize before = p->pos;
         WcStr mdoc = collect_doc_comments(p);
         WcAttr *mattrs = nullptr;
         usize mattr_count = 0;
@@ -1717,6 +1747,9 @@ static WcItem *parse_trait_item(WcParser *p, WcSpan start, bool is_pub, WcStr do
         } else {
             parse_error(p, "W0114", cur(p)->span, "expected `fn` inside trait block");
             sync_stmt(p);
+        }
+        if (p->pos == before && !at_eof(p)) {
+            advance(p);
         }
     }
     expect(p, WC_TOK_RBRACE, "W0106");
@@ -1754,6 +1787,7 @@ static WcItem *parse_impl_item(WcParser *p, WcSpan start, WcStr doc, WcAttr *att
     expect(p, WC_TOK_LBRACE, "W0106");
     WC_VEC(WcItem *) items = WC_VEC_INIT;
     while (!at_eof(p) && !check(p, WC_TOK_RBRACE)) {
+        usize before = p->pos;
         WcStr mdoc = collect_doc_comments(p);
         WcAttr *mattrs = nullptr;
         usize mattr_count = 0;
@@ -1791,6 +1825,9 @@ static WcItem *parse_impl_item(WcParser *p, WcSpan start, WcStr doc, WcAttr *att
         } else {
             parse_error(p, "W0115", cur(p)->span, "expected `fn` or `const` inside impl block");
             sync_stmt(p);
+        }
+        if (p->pos == before && !at_eof(p)) {
+            advance(p);
         }
     }
     expect(p, WC_TOK_RBRACE, "W0106");

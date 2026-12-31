@@ -6,8 +6,13 @@ typedef struct WcFormatter {
 } WcFormatter;
 
 static void write_indent(WcFormatter *f) {
-    for (u32 i = 0; i < f->indent; i++) {
-        wc_buf_push_cstr(f->out, "    ");
+    static const char SPACES[] =
+        "                                                                ";
+    usize remaining = (usize)f->indent * 4;
+    while (remaining > 0) {
+        usize chunk = remaining < (sizeof(SPACES) - 1) ? remaining : (sizeof(SPACES) - 1);
+        wc_buf_push_bytes(f->out, SPACES, chunk);
+        remaining -= chunk;
     }
 }
 
@@ -398,6 +403,7 @@ static void fmt_expr(WcFormatter *f, const WcExpr *e) {
 }
 
 static void fmt_stmt(WcFormatter *f, const WcStmt *s) {
+    if (s == nullptr) return;
     switch (s->kind) {
     case WC_STMT_ERROR:
         wc_buf_push_cstr(f->out, "<error>");
@@ -474,6 +480,7 @@ static void fmt_stmt(WcFormatter *f, const WcStmt *s) {
 }
 
 static void fmt_item(WcFormatter *f, const WcItem *item) {
+    if (item == nullptr) return;
     fmt_doc(f, item->doc);
     fmt_attrs(f, item->attrs, item->attr_count);
     write_indent(f);
@@ -688,11 +695,13 @@ static void fmt_item(WcFormatter *f, const WcItem *item) {
 }
 
 void wc_fmt_module(const WcModule *mod, WcBuf *out) {
+    if (mod == nullptr || out == nullptr) return;
     WcFormatter f = {.out = out, .indent = 0};
     for (usize i = 0; i < mod->item_count; i++) {
         if (i > 0) {
             // Keep consecutive imports grouped without blank lines between them.
-            bool both_imports = mod->items[i - 1]->kind == WC_ITEM_IMPORT &&
+            bool both_imports = mod->items[i - 1] != nullptr && mod->items[i] != nullptr &&
+                                mod->items[i - 1]->kind == WC_ITEM_IMPORT &&
                                 mod->items[i]->kind == WC_ITEM_IMPORT;
             if (!both_imports) {
                 wc_buf_push_char(out, '\n');

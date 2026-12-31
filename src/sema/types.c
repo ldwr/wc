@@ -1,5 +1,10 @@
 #include "sema/types.h"
 
+static_assert(WC_TY_I8 < WC_TY_USIZE && WC_TY_USIZE + 1 == WC_TY_F32 &&
+                  WC_TY_F32 + 1 == WC_TY_F64 && WC_TY_F64 + 1 == WC_TY_INT_LIT &&
+                  WC_TY_INT_LIT + 1 == WC_TY_FLOAT_LIT && WC_TY_FLOAT_LIT + 1 == WC_TY_NONE_LIT,
+              "WcSemTypeKind numeric and primitive ordering invariant broken");
+
 static WcSemType *make_prim(WcArena *arena, WcSemTypeKind kind) {
     WcSemType *t = WC_ARENA_NEW(arena, WcSemType);
     t->kind = kind;
@@ -107,7 +112,7 @@ WcSemType *wc_ty_param(WcTypeCtx *ctx, WcStr name, u32 index) {
 }
 
 WcSemType *wc_ty_subst(WcTypeCtx *ctx, WcSemType *t, WcSemType **args, usize arg_count) {
-    if (t == nullptr || arg_count == 0) {
+    if (t == nullptr || arg_count == 0 || t->kind <= WC_TY_NONE_LIT) {
         return t;
     }
     switch (t->kind) {
@@ -116,45 +121,68 @@ WcSemType *wc_ty_subst(WcTypeCtx *ctx, WcSemType *t, WcSemType **args, usize arg
             return args[t->param.index];
         }
         return t;
-    case WC_TY_REF:
-        return wc_ty_ref(ctx, wc_ty_subst(ctx, t->ref.inner, args, arg_count), t->ref.is_mut);
-    case WC_TY_PTR:
-        return wc_ty_ptr(ctx, wc_ty_subst(ctx, t->ptr.inner, args, arg_count), t->ptr.is_mut);
-    case WC_TY_SLICE:
-        return wc_ty_slice(ctx, wc_ty_subst(ctx, t->slice.elem, args, arg_count), t->slice.is_mut);
-    case WC_TY_ARRAY:
-        return wc_ty_array(ctx, wc_ty_subst(ctx, t->array.elem, args, arg_count), t->array.len);
-    case WC_TY_OPTION:
-        return wc_ty_option(ctx, wc_ty_subst(ctx, t->option.inner, args, arg_count));
-    case WC_TY_ERROR_UNION:
-        return wc_ty_error_union(ctx, wc_ty_subst(ctx, t->error_union.ok_type, args, arg_count),
-                                 wc_ty_subst(ctx, t->error_union.err_type, args, arg_count));
+    case WC_TY_REF: {
+        WcSemType *inner = wc_ty_subst(ctx, t->ref.inner, args, arg_count);
+        return inner == t->ref.inner ? t : wc_ty_ref(ctx, inner, t->ref.is_mut);
+    }
+    case WC_TY_PTR: {
+        WcSemType *inner = wc_ty_subst(ctx, t->ptr.inner, args, arg_count);
+        return inner == t->ptr.inner ? t : wc_ty_ptr(ctx, inner, t->ptr.is_mut);
+    }
+    case WC_TY_SLICE: {
+        WcSemType *elem = wc_ty_subst(ctx, t->slice.elem, args, arg_count);
+        return elem == t->slice.elem ? t : wc_ty_slice(ctx, elem, t->slice.is_mut);
+    }
+    case WC_TY_ARRAY: {
+        WcSemType *elem = wc_ty_subst(ctx, t->array.elem, args, arg_count);
+        return elem == t->array.elem ? t : wc_ty_array(ctx, elem, t->array.len);
+    }
+    case WC_TY_OPTION: {
+        WcSemType *inner = wc_ty_subst(ctx, t->option.inner, args, arg_count);
+        return inner == t->option.inner ? t : wc_ty_option(ctx, inner);
+    }
+    case WC_TY_ERROR_UNION: {
+        WcSemType *ok_t = wc_ty_subst(ctx, t->error_union.ok_type, args, arg_count);
+        WcSemType *err_t = wc_ty_subst(ctx, t->error_union.err_type, args, arg_count);
+        if (ok_t == t->error_union.ok_type && err_t == t->error_union.err_type) {
+            return t;
+        }
+        return wc_ty_error_union(ctx, ok_t, err_t);
+    }
     case WC_TY_FN: {
+        WcSemType *ret = wc_ty_subst(ctx, t->fn.ret_type, args, arg_count);
+        bool changed = (ret != t->fn.ret_type);
+        WcSemType *pstack[16];
         WcSemType **np = nullptr;
         if (t->fn.param_count > 0) {
-            np = WC_ARENA_ARRAY(ctx->arena, WcSemType *, t->fn.param_count);
+            np = t->fn.param_count <= 16
+                     ? pstack
+                     : WC_ARENA_ARRAY(ctx->arena, WcSemType *, t->fn.param_count);
             for (usize i = 0; i < t->fn.param_count; i++) {
                 np[i] = wc_ty_subst(ctx, t->fn.params[i], args, arg_count);
+                if (np[i] != t->fn.params[i]) {
+                    changed = true;
+                }
             }
         }
-        return wc_ty_fn(ctx, np, t->fn.param_count,
-                        wc_ty_subst(ctx, t->fn.ret_type, args, arg_count), t->fn.is_extern);
+        if (!changed) {
+            return t;
+        }
+        return wc_ty_fn(ctx, np, t->fn.param_count, ret, t->fn.is_extern);
     }
     case WC_TY_STRUCT: {
-        if (t->strukt.type_arg_count == 0 && t->strukt.field_count == 0) {
+        if (t->strukt.type_arg_count == 0) {
             return t;
         }
         WcSemType *copy = WC_ARENA_NEW(ctx->arena, WcSemType);
         *copy = *t;
-        if (t->strukt.type_arg_count > 0) {
-            copy->strukt.type_args = WC_ARENA_ARRAY(ctx->arena, WcSemType *, t->strukt.type_arg_count);
-            for (usize i = 0; i < t->strukt.type_arg_count; i++) {
-                copy->strukt.type_args[i] = wc_ty_subst(ctx, t->strukt.type_args[i], args, arg_count);
-            }
+        copy->strukt.type_args = WC_ARENA_ARRAY(ctx->arena, WcSemType *, t->strukt.type_arg_count);
+        for (usize i = 0; i < t->strukt.type_arg_count; i++) {
+            copy->strukt.type_args[i] = wc_ty_subst(ctx, t->strukt.type_args[i], args, arg_count);
         }
         if (t->strukt.field_count > 0) {
             copy->strukt.fields = WC_ARENA_ARRAY(ctx->arena, WcSemField, t->strukt.field_count);
-            bool all_copy = t->strukt.is_copy;
+            bool all_copy = true;
             for (usize i = 0; i < t->strukt.field_count; i++) {
                 copy->strukt.fields[i] = t->strukt.fields[i];
                 copy->strukt.fields[i].type =
@@ -168,16 +196,48 @@ WcSemType *wc_ty_subst(WcTypeCtx *ctx, WcSemType *t, WcSemType **args, usize arg
         return copy;
     }
     case WC_TY_ENUM: {
-        if (t->enm.type_arg_count == 0 && t->enm.variant_count == 0) {
+        if (t->enm.type_arg_count == 0) {
             return t;
         }
         WcSemType *copy = WC_ARENA_NEW(ctx->arena, WcSemType);
         *copy = *t;
-        if (t->enm.type_arg_count > 0) {
-            copy->enm.type_args = WC_ARENA_ARRAY(ctx->arena, WcSemType *, t->enm.type_arg_count);
-            for (usize i = 0; i < t->enm.type_arg_count; i++) {
-                copy->enm.type_args[i] = wc_ty_subst(ctx, t->enm.type_args[i], args, arg_count);
+        copy->enm.type_args = WC_ARENA_ARRAY(ctx->arena, WcSemType *, t->enm.type_arg_count);
+        for (usize i = 0; i < t->enm.type_arg_count; i++) {
+            copy->enm.type_args[i] = wc_ty_subst(ctx, t->enm.type_args[i], args, arg_count);
+        }
+        if (t->enm.variant_count > 0) {
+            copy->enm.variants = WC_ARENA_ARRAY(ctx->arena, WcSemVariant, t->enm.variant_count);
+            bool all_copy = true;
+            for (usize v = 0; v < t->enm.variant_count; v++) {
+                copy->enm.variants[v] = t->enm.variants[v];
+                if (t->enm.variants[v].tuple_count > 0) {
+                    usize tc = t->enm.variants[v].tuple_count;
+                    copy->enm.variants[v].tuple_types = WC_ARENA_ARRAY(ctx->arena, WcSemType *, tc);
+                    for (usize k = 0; k < tc; k++) {
+                        WcSemType *st = wc_ty_subst(ctx, t->enm.variants[v].tuple_types[k], args,
+                                                    arg_count);
+                        copy->enm.variants[v].tuple_types[k] = st;
+                        if (!wc_ty_is_copy(st)) {
+                            all_copy = false;
+                        }
+                    }
+                }
+                if (t->enm.variants[v].struct_field_count > 0) {
+                    usize sfc = t->enm.variants[v].struct_field_count;
+                    copy->enm.variants[v].struct_fields =
+                        WC_ARENA_ARRAY(ctx->arena, WcSemField, sfc);
+                    for (usize k = 0; k < sfc; k++) {
+                        copy->enm.variants[v].struct_fields[k] = t->enm.variants[v].struct_fields[k];
+                        WcSemType *st = wc_ty_subst(
+                            ctx, t->enm.variants[v].struct_fields[k].type, args, arg_count);
+                        copy->enm.variants[v].struct_fields[k].type = st;
+                        if (!wc_ty_is_copy(st)) {
+                            all_copy = false;
+                        }
+                    }
+                }
             }
+            copy->enm.is_copy = all_copy;
         }
         return copy;
     }
@@ -188,22 +248,7 @@ WcSemType *wc_ty_subst(WcTypeCtx *ctx, WcSemType *t, WcSemType **args, usize arg
 
 bool wc_ty_is_int(const WcSemType *t) {
     if (t == nullptr) return false;
-    switch (t->kind) {
-    case WC_TY_I8:
-    case WC_TY_I16:
-    case WC_TY_I32:
-    case WC_TY_I64:
-    case WC_TY_ISIZE:
-    case WC_TY_U8:
-    case WC_TY_U16:
-    case WC_TY_U32:
-    case WC_TY_U64:
-    case WC_TY_USIZE:
-    case WC_TY_INT_LIT:
-        return true;
-    default:
-        return false;
-    }
+    return (t->kind >= WC_TY_I8 && t->kind <= WC_TY_USIZE) || t->kind == WC_TY_INT_LIT;
 }
 
 bool wc_ty_is_float(const WcSemType *t) {
@@ -212,7 +257,7 @@ bool wc_ty_is_float(const WcSemType *t) {
 }
 
 bool wc_ty_is_numeric(const WcSemType *t) {
-    return wc_ty_is_int(t) || wc_ty_is_float(t);
+    return t != nullptr && t->kind >= WC_TY_I8 && t->kind <= WC_TY_FLOAT_LIT;
 }
 
 bool wc_ty_is_copy(const WcSemType *t) {
@@ -273,10 +318,14 @@ WcSemType *wc_ty_default_lit(WcTypeCtx *ctx, WcSemType *t) {
 bool wc_ty_eq(const WcSemType *a, const WcSemType *b) {
     if (a == b) return true;
     if (a == nullptr || b == nullptr) return false;
-    if (a->kind == WC_TY_ERROR || b->kind == WC_TY_ERROR) return true;
-    if (a->kind != b->kind) return false;
+    WcSemTypeKind ak = a->kind;
+    WcSemTypeKind bk = b->kind;
+    if (ak == WC_TY_ERROR || bk == WC_TY_ERROR) return true;
+    if (ak != bk) return false;
+    // Fast path: all primitive and literal kinds have no payload.
+    if (ak <= WC_TY_NONE_LIT) return true;
 
-    switch (a->kind) {
+    switch (ak) {
     case WC_TY_REF:
         return a->ref.is_mut == b->ref.is_mut && wc_ty_eq(a->ref.inner, b->ref.inner);
     case WC_TY_PTR:
@@ -327,50 +376,62 @@ bool wc_ty_eq(const WcSemType *a, const WcSemType *b) {
 }
 
 bool wc_ty_can_assign(const WcSemType *expected, const WcSemType *actual) {
+    if (expected == actual) return true;
     if (expected == nullptr || actual == nullptr) return true;
-    if (expected->kind == WC_TY_ERROR || actual->kind == WC_TY_ERROR) return true;
-    if (actual->kind == WC_TY_NEVER) return true;
-    if (wc_ty_eq(expected, actual)) return true;
+    WcSemTypeKind ek = expected->kind;
+    WcSemTypeKind ak = actual->kind;
+    if (ek == WC_TY_ERROR || ak == WC_TY_ERROR || ak == WC_TY_NEVER) return true;
+
+    // Fast path when kinds match
+    if (ek == ak) {
+        if (ek <= WC_TY_NONE_LIT) return true;
+        if (wc_ty_eq(expected, actual)) return true;
+        if (ek == WC_TY_REF) {
+            // &mut T coerces to &T
+            return !expected->ref.is_mut && actual->ref.is_mut &&
+                   wc_ty_eq(expected->ref.inner, actual->ref.inner);
+        }
+        if (ek == WC_TY_SLICE) {
+            // []mut T coerces to []T
+            return !expected->slice.is_mut && wc_ty_eq(expected->slice.elem, actual->slice.elem);
+        }
+        if (ek == WC_TY_ERROR_UNION) {
+            // Error union coercion: any error `E` converts to `std::Error`
+            if (wc_ty_can_assign(expected->error_union.ok_type, actual->error_union.ok_type)) {
+                const WcSemType *ee = expected->error_union.err_type;
+                const WcSemType *ae = actual->error_union.err_type;
+                if (wc_ty_eq(ee, ae)) {
+                    return true;
+                }
+                if (ee != nullptr && ee->kind == WC_TY_STRUCT &&
+                    wc_str_eq_cstr(ee->strukt.name, "std::Error")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (ek == WC_TY_OPTION) {
+            // e.g. ?T -> ??T
+            return wc_ty_can_assign(expected->option.inner, actual);
+        }
+        return false;
+    }
 
     // Integer & float literal coercion
-    if (actual->kind == WC_TY_INT_LIT && wc_ty_is_int(expected)) return true;
-    if (actual->kind == WC_TY_FLOAT_LIT && wc_ty_is_float(expected)) return true;
-    if (expected->kind == WC_TY_INT_LIT && wc_ty_is_int(actual)) return true;
-    if (expected->kind == WC_TY_FLOAT_LIT && wc_ty_is_float(actual)) return true;
+    if (ak == WC_TY_INT_LIT && wc_ty_is_int(expected)) return true;
+    if (ak == WC_TY_FLOAT_LIT && wc_ty_is_float(expected)) return true;
+    if (ek == WC_TY_INT_LIT && wc_ty_is_int(actual)) return true;
+    if (ek == WC_TY_FLOAT_LIT && wc_ty_is_float(actual)) return true;
 
     // Option coercions: `none` -> ?T and `T` -> ?T
-    if (expected->kind == WC_TY_OPTION) {
-        if (actual->kind == WC_TY_NONE_LIT) return true;
-        if (wc_ty_can_assign(expected->option.inner, actual)) return true;
+    if (ek == WC_TY_OPTION) {
+        if (ak == WC_TY_NONE_LIT) return true;
+        return wc_ty_can_assign(expected->option.inner, actual);
     }
 
-    // Error union coercion: any error `E` converts to `std::Error`
-    if (expected->kind == WC_TY_ERROR_UNION && actual->kind == WC_TY_ERROR_UNION) {
-        if (wc_ty_can_assign(expected->error_union.ok_type, actual->error_union.ok_type)) {
-            if (wc_ty_eq(expected->error_union.err_type, actual->error_union.err_type)) {
-                return true;
-            }
-            if (expected->error_union.err_type->kind == WC_TY_STRUCT &&
-                wc_str_eq_cstr(expected->error_union.err_type->strukt.name, "std::Error")) {
-                return true;
-            }
-        }
-    }
-
-    // &mut T coerces to &T
-    if (expected->kind == WC_TY_REF && !expected->ref.is_mut && actual->kind == WC_TY_REF &&
-        actual->ref.is_mut && wc_ty_eq(expected->ref.inner, actual->ref.inner)) {
-        return true;
-    }
-
-    // []mut T coerces to []T, and [N]T coerces to []T
-    if (expected->kind == WC_TY_SLICE && !expected->slice.is_mut) {
-        if (actual->kind == WC_TY_SLICE && wc_ty_eq(expected->slice.elem, actual->slice.elem)) {
-            return true;
-        }
-        if (actual->kind == WC_TY_ARRAY && wc_ty_eq(expected->slice.elem, actual->array.elem)) {
-            return true;
-        }
+    // [N]T coerces to []T
+    if (ek == WC_TY_SLICE && !expected->slice.is_mut && ak == WC_TY_ARRAY) {
+        return wc_ty_eq(expected->slice.elem, actual->array.elem);
     }
 
     return false;
@@ -379,6 +440,7 @@ bool wc_ty_can_assign(const WcSemType *expected, const WcSemType *actual) {
 WcSemType *wc_ty_unify(WcTypeCtx *ctx, WcSemType *a, WcSemType *b) {
     if (a == nullptr || a->kind == WC_TY_ERROR) return b != nullptr ? b : ctx->t_error;
     if (b == nullptr || b->kind == WC_TY_ERROR) return a;
+    if (a == b) return a;
     if (a->kind == WC_TY_NEVER) return b;
     if (b->kind == WC_TY_NEVER) return a;
     if (wc_ty_eq(a, b)) return a;
@@ -441,11 +503,12 @@ void wc_ty_format(const WcSemType *t, WcBuf *out) {
         wc_ty_format(t->option.inner, out);
         break;
     case WC_TY_ERROR_UNION:
-        if (t->error_union.ok_type->kind != WC_TY_VOID) {
+        if (t->error_union.ok_type != nullptr && t->error_union.ok_type->kind != WC_TY_VOID) {
             wc_ty_format(t->error_union.ok_type, out);
         }
         wc_buf_push_char(out, '!');
-        if (!(t->error_union.err_type->kind == WC_TY_STRUCT &&
+        if (t->error_union.err_type != nullptr &&
+            !(t->error_union.err_type->kind == WC_TY_STRUCT &&
               wc_str_eq_cstr(t->error_union.err_type->strukt.name, "std::Error"))) {
             wc_ty_format(t->error_union.err_type, out);
         }

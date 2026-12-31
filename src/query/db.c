@@ -20,11 +20,17 @@ void wc_query_db_free(WcQueryDb *db) {
     memset(db, 0, sizeof(*db));
 }
 
+static void db_reserve_items(WcQueryDb *db, usize min_cap) {
+    if (min_cap <= db->item_cap) return;
+    usize nc = db->item_cap == 0 ? 32 : db->item_cap;
+    while (nc < min_cap) nc *= 2;
+    db->items = (WcItemRecord *)realloc(db->items, nc * sizeof(WcItemRecord));
+    db->item_cap = nc;
+}
+
 static WcItemRecord *db_add_record(WcQueryDb *db, WcItemRecord rec) {
     if (db->item_count >= db->item_cap) {
-        usize nc = db->item_cap == 0 ? 32 : db->item_cap * 2;
-        db->items = (WcItemRecord *)realloc(db->items, nc * sizeof(WcItemRecord));
-        db->item_cap = nc;
+        db_reserve_items(db, db->item_count + 1);
     }
     usize idx = db->item_count++;
     db->items[idx] = rec;
@@ -32,13 +38,32 @@ static WcItemRecord *db_add_record(WcQueryDb *db, WcItemRecord rec) {
     return &db->items[idx];
 }
 
+static const WcItemRecord *db_find_exact(const WcQueryDb *db, WcStr qname) {
+    void *hit = nullptr;
+    if (!wc_map_get(&db->name_to_idx, wc_str_hash(qname), &hit)) {
+        return nullptr;
+    }
+    usize idx = (usize)(uintptr_t)hit - 1;
+    if (idx < db->item_count && wc_str_eq(db->items[idx].qualified_name, qname)) {
+        return &db->items[idx];
+    }
+    // Hash-collision fallback
+    for (usize i = 0; i < db->item_count; i++) {
+        if (wc_str_eq(db->items[i].qualified_name, qname)) {
+            return &db->items[i];
+        }
+    }
+    return nullptr;
+}
+
 static WcItemRecord *db_find_mut(WcQueryDb *db, WcStr qname) {
     void *hit = nullptr;
-    if (wc_map_get(&db->name_to_idx, wc_str_hash(qname), &hit)) {
-        usize idx = (usize)(uintptr_t)hit - 1;
-        if (idx < db->item_count && wc_str_eq(db->items[idx].qualified_name, qname)) {
-            return &db->items[idx];
-        }
+    if (!wc_map_get(&db->name_to_idx, wc_str_hash(qname), &hit)) {
+        return nullptr;
+    }
+    usize idx = (usize)(uintptr_t)hit - 1;
+    if (idx < db->item_count && wc_str_eq(db->items[idx].qualified_name, qname)) {
+        return &db->items[idx];
     }
     for (usize i = 0; i < db->item_count; i++) {
         if (wc_str_eq(db->items[i].qualified_name, qname)) {
@@ -49,19 +74,11 @@ static WcItemRecord *db_find_mut(WcQueryDb *db, WcStr qname) {
 }
 
 const WcItemRecord *wc_query_db_find(const WcQueryDb *db, WcStr query_name) {
-    void *hit = nullptr;
-    if (wc_map_get(&db->name_to_idx, wc_str_hash(query_name), &hit)) {
-        usize idx = (usize)(uintptr_t)hit - 1;
-        if (idx < db->item_count && wc_str_eq(db->items[idx].qualified_name, query_name)) {
-            return &db->items[idx];
-        }
+    const WcItemRecord *exact = db_find_exact(db, query_name);
+    if (exact != nullptr) {
+        return exact;
     }
-    for (usize i = 0; i < db->item_count; i++) {
-        if (wc_str_eq(db->items[i].qualified_name, query_name)) {
-            return &db->items[i];
-        }
-    }
-    // Fallback: match by short name or trailing `::name`
+    // Fallback: match by short name
     for (usize i = 0; i < db->item_count; i++) {
         if (wc_str_eq(db->items[i].short_name, query_name)) {
             return &db->items[i];
@@ -80,6 +97,31 @@ static void add_unique_str(WcStr **arr, usize *count, usize *cap, WcStr val) {
         *cap = nc;
     }
     (*arr)[(*count)++] = val;
+}
+
+static bool add_unique_str_set(WcStr **arr, usize *count, usize *cap, WcMap *seen_set, WcStr val) {
+    u64 h = wc_str_hash(val);
+    void *hit = nullptr;
+    if (wc_map_get(seen_set, h, &hit)) {
+        usize idx = (usize)(uintptr_t)hit - 1;
+        if (idx < *count && wc_str_eq((*arr)[idx], val)) {
+            return false;
+        }
+        for (usize i = 0; i < *count; i++) {
+            if (wc_str_eq((*arr)[i], val)) return false;
+        }
+    }
+    if (*count >= *cap) {
+        usize nc = *cap == 0 ? 8 : *cap * 2;
+        *arr = (WcStr *)realloc(*arr, nc * sizeof(WcStr));
+        *cap = nc;
+    }
+    usize new_idx = (*count)++;
+    (*arr)[new_idx] = val;
+    if (hit == nullptr) {
+        wc_map_put(seen_set, h, (void *)(uintptr_t)(new_idx + 1));
+    }
+    return true;
 }
 
 // --- Canonical Signature Formatting & AST Dependency Walking ---
@@ -255,6 +297,7 @@ typedef struct DepWalker {
     const WcSemModule *mod;
     WcItemRecord *rec;
     WcBlake3Hasher *body_hasher;
+    WcMap *dep_set;
 } DepWalker;
 
 static void hash_str(WcBlake3Hasher *h, WcStr s) {
@@ -267,8 +310,30 @@ static void record_dep_sym(DepWalker *w, const WcSymbol *sym) {
     if (sym == nullptr || sym->is_builtin || sym->kind == WC_SYM_MODULE) return;
     if (sym->qualified_name.len == 0) return;
     if (wc_str_eq(sym->qualified_name, w->rec->qualified_name)) return; // ignore self-recursion
+
+    u64 h = wc_str_hash(sym->qualified_name);
+    void *hit = nullptr;
+    if (wc_map_get(w->dep_set, h, &hit)) {
+        usize idx = (usize)(uintptr_t)hit - 1;
+        if (idx < w->rec->dep_count && wc_str_eq(w->rec->deps[idx], sym->qualified_name)) {
+            return;
+        }
+        for (usize i = 0; i < w->rec->dep_count; i++) {
+            if (wc_str_eq(w->rec->deps[i], sym->qualified_name)) return;
+        }
+    }
+
     WcStr qcopy = wc_arena_str_copy(&w->db->arena, sym->qualified_name);
-    add_unique_str(&w->rec->deps, &w->rec->dep_count, &w->rec->dep_cap, qcopy);
+    if (w->rec->dep_count >= w->rec->dep_cap) {
+        usize nc = w->rec->dep_cap == 0 ? 8 : w->rec->dep_cap * 2;
+        w->rec->deps = (WcStr *)realloc(w->rec->deps, nc * sizeof(WcStr));
+        w->rec->dep_cap = nc;
+    }
+    usize new_idx = w->rec->dep_count++;
+    w->rec->deps[new_idx] = qcopy;
+    if (hit == nullptr) {
+        wc_map_put(w->dep_set, h, (void *)(uintptr_t)(new_idx + 1));
+    }
 }
 
 static void walk_type(DepWalker *w, const WcType *t);
@@ -276,17 +341,19 @@ static void walk_expr(DepWalker *w, const WcExpr *e);
 static void walk_stmt(DepWalker *w, const WcStmt *s);
 static void walk_block(DepWalker *w, const WcBlock *b);
 
-static void walk_path_dep(DepWalker *w, const WcPath *p) {
+static void walk_path_dep(DepWalker *w, const WcPath *p, bool resolve_path) {
     for (usize i = 0; i < p->segment_count; i++) {
         hash_str(w->body_hasher, p->segments[i]);
     }
     for (usize i = 0; i < p->generic_arg_count; i++) {
         walk_type(w, p->generic_args[i]);
     }
-    // Resolve path against sema (non-const cast safe: lookup is read-only when already indexed)
-    WcSymbol *sym = wc_sema_lookup_path((WcSemaCtx *)w->sema, (WcSemModule *)w->mod, p, nullptr,
-                                        nullptr);
-    record_dep_sym(w, sym);
+    if (resolve_path) {
+        // Resolve path against sema (non-const cast safe: lookup is read-only when already indexed)
+        WcSymbol *sym = wc_sema_lookup_path((WcSemaCtx *)w->sema, (WcSemModule *)w->mod, p, nullptr,
+                                            nullptr);
+        record_dep_sym(w, sym);
+    }
 }
 
 static void walk_type(DepWalker *w, const WcType *t) {
@@ -294,7 +361,7 @@ static void walk_type(DepWalker *w, const WcType *t) {
     u8 k = (u8)t->kind;
     wc_blake3_update(w->body_hasher, &k, 1);
     switch (t->kind) {
-    case WC_TYPE_PATH: walk_path_dep(w, &t->path); break;
+    case WC_TYPE_PATH: walk_path_dep(w, &t->path, true); break;
     case WC_TYPE_REF:
         wc_blake3_update(w->body_hasher, &t->ref.is_mut, 1);
         walk_type(w, t->ref.inner);
@@ -332,7 +399,7 @@ static void walk_pat(DepWalker *w, const WcPat *p) {
     case WC_PAT_BINDING: hash_str(w->body_hasher, p->binding.name); break;
     case WC_PAT_LITERAL: walk_expr(w, p->literal.expr); break;
     case WC_PAT_PATH:
-        walk_path_dep(w, &p->path.path);
+        walk_path_dep(w, &p->path.path, true);
         for (usize i = 0; i < p->path.arg_count; i++) walk_pat(w, p->path.args[i]);
         break;
     case WC_PAT_RANGE:
@@ -377,7 +444,7 @@ static void walk_expr(DepWalker *w, const WcExpr *e) {
         walk_expr(w, e->result_val.value);
         break;
     case WC_EXPR_PATH:
-        walk_path_dep(w, &e->path);
+        walk_path_dep(w, &e->path, resolved == nullptr);
         break;
     case WC_EXPR_UNARY:
         wc_blake3_update(w->body_hasher, &e->unary.op, 1);
@@ -411,7 +478,7 @@ static void walk_expr(DepWalker *w, const WcExpr *e) {
         walk_expr(w, e->catch_expr.fallback);
         break;
     case WC_EXPR_STRUCT_LIT:
-        walk_path_dep(w, &e->struct_lit.path);
+        walk_path_dep(w, &e->struct_lit.path, resolved == nullptr);
         for (usize i = 0; i < e->struct_lit.field_count; i++) {
             hash_str(w->body_hasher, e->struct_lit.fields[i].name);
             walk_expr(w, e->struct_lit.fields[i].value);
@@ -488,7 +555,8 @@ static void walk_block(DepWalker *w, const WcBlock *b) {
 }
 
 static void index_single_item(WcQueryDb *db, const WcSemaCtx *sema, const WcSemModule *mod,
-                              const WcItem *item, WcStr owner_prefix, const WcSymbol *sem_sym) {
+                              const WcItem *item, WcStr owner_prefix, const WcSymbol *sem_sym,
+                              WcBuf *qbuf, WcBuf *sig_buf, WcMap *dep_set) {
     const WcSourceFile *sf = wc_source_mgr_get(sema->sources, mod->file_id);
     WcLoc loc = wc_source_file_loc(sf, item->span.start);
 
@@ -507,30 +575,28 @@ static void index_single_item(WcQueryDb *db, const WcSemaCtx *sema, const WcSemM
     default: return;
     }
 
-    WcBuf qbuf;
-    wc_buf_init(&qbuf);
-    wc_buf_push_str(&qbuf, mod->name);
-    wc_buf_push_cstr(&qbuf, "::");
+    wc_buf_clear(qbuf);
+    wc_buf_push_str(qbuf, mod->name);
+    wc_buf_push_cstr(qbuf, "::");
     if (owner_prefix.len > 0) {
-        wc_buf_push_str(&qbuf, owner_prefix);
-        wc_buf_push_cstr(&qbuf, "::");
+        wc_buf_push_str(qbuf, owner_prefix);
+        wc_buf_push_cstr(qbuf, "::");
     }
-    wc_buf_push_str(&qbuf, short_name);
+    wc_buf_push_str(qbuf, short_name);
 
-    WcBuf sig_buf;
-    wc_buf_init(&sig_buf);
-    build_item_signature(item, owner_prefix, &sig_buf);
+    wc_buf_clear(sig_buf);
+    build_item_signature(item, owner_prefix, sig_buf);
 
-    WcHash256 sh = wc_blake3_hash(sig_buf.data, sig_buf.len);
+    WcHash256 sh = wc_blake3_hash(sig_buf->data, sig_buf->len);
 
     WcItemRecord rec = {
-        .qualified_name = wc_arena_str_copy(&db->arena, wc_buf_as_str(&qbuf)),
+        .qualified_name = wc_arena_str_copy(&db->arena, wc_buf_as_str(qbuf)),
         .short_name = wc_arena_str_copy(&db->arena, short_name),
         .module_name = wc_arena_str_copy(&db->arena, mod->name),
         .kind_name = kind_name,
         .file_path = sf ? wc_arena_str_copy(&db->arena, sf->path) : WC_STR_EMPTY,
         .doc = wc_arena_str_copy(&db->arena, item->doc),
-        .signature = wc_arena_str_copy(&db->arena, wc_buf_as_str(&sig_buf)),
+        .signature = wc_arena_str_copy(&db->arena, wc_buf_as_str(sig_buf)),
         .span = item->span,
         .line = loc.line,
         .col = loc.col,
@@ -540,8 +606,6 @@ static void index_single_item(WcQueryDb *db, const WcSemaCtx *sema, const WcSemM
         .file_id = mod->file_id,
     };
     wc_hash256_to_hex(sh, rec.sig_hash);
-    wc_buf_free(&qbuf);
-    wc_buf_free(&sig_buf);
 
     WcItemRecord *stored = db_add_record(db, rec);
 
@@ -550,7 +614,15 @@ static void index_single_item(WcQueryDb *db, const WcSemaCtx *sema, const WcSemM
     wc_blake3_init(&bh);
     wc_blake3_update(&bh, sh.bytes, WC_BLAKE3_OUT_LEN);
 
-    DepWalker walker = {.db = db, .sema = sema, .mod = mod, .rec = stored, .body_hasher = &bh};
+    wc_map_clear(dep_set);
+    DepWalker walker = {
+        .db = db,
+        .sema = sema,
+        .mod = mod,
+        .rec = stored,
+        .body_hasher = &bh,
+        .dep_set = dep_set,
+    };
     switch (item->kind) {
     case WC_ITEM_FN:
         for (usize p = 0; p < item->fn_decl.param_count; p++) {
@@ -590,6 +662,35 @@ static void index_single_item(WcQueryDb *db, const WcSemaCtx *sema, const WcSemM
 }
 
 void wc_query_db_build(WcQueryDb *db, const WcSemaCtx *sema) {
+    // 0. Pre-size `db->items` based on total AST items across user modules to avoid realloc churn
+    usize estimated_items = 0;
+    for (usize mi = 0; mi < sema->module_count; mi++) {
+        const WcSemModule *mod = sema->modules[mi];
+        if (mod->is_builtin || mod->ast == nullptr) continue;
+        for (usize i = 0; i < mod->ast->item_count; i++) {
+            const WcItem *item = mod->ast->items[i];
+            if (item->kind == WC_ITEM_IMPL) {
+                for (usize j = 0; j < item->impl_decl.item_count; j++) {
+                    if (item->impl_decl.items[j]->kind == WC_ITEM_FN) estimated_items++;
+                }
+            } else if (item->kind == WC_ITEM_FN || item->kind == WC_ITEM_STRUCT ||
+                       item->kind == WC_ITEM_ENUM || item->kind == WC_ITEM_TRAIT ||
+                       item->kind == WC_ITEM_TYPE_ALIAS || item->kind == WC_ITEM_CONST) {
+                estimated_items++;
+            }
+        }
+    }
+    if (estimated_items > 0) {
+        db_reserve_items(db, db->item_count + estimated_items);
+    }
+
+    WcBuf qbuf, sig_buf, owner_buf;
+    wc_buf_init(&qbuf);
+    wc_buf_init(&sig_buf);
+    wc_buf_init(&owner_buf);
+    WcMap dep_set;
+    wc_map_init(&dep_set);
+
     // 1. Index every top-level definition and `impl` method across all user modules
     for (usize mi = 0; mi < sema->module_count; mi++) {
         const WcSemModule *mod = sema->modules[mi];
@@ -598,16 +699,15 @@ void wc_query_db_build(WcQueryDb *db, const WcSemaCtx *sema) {
         for (usize i = 0; i < mod->ast->item_count; i++) {
             const WcItem *item = mod->ast->items[i];
             if (item->kind == WC_ITEM_IMPL) {
-                WcBuf owner;
-                wc_buf_init(&owner);
-                format_ast_type(item->impl_decl.target_type, &owner);
-                WcStr owner_str = wc_arena_str_copy(&db->arena, wc_buf_as_str(&owner));
-                wc_buf_free(&owner);
+                wc_buf_clear(&owner_buf);
+                format_ast_type(item->impl_decl.target_type, &owner_buf);
+                WcStr owner_str = wc_arena_str_copy(&db->arena, wc_buf_as_str(&owner_buf));
 
                 for (usize j = 0; j < item->impl_decl.item_count; j++) {
                     const WcItem *member = item->impl_decl.items[j];
                     if (member->kind == WC_ITEM_FN) {
-                        index_single_item(db, sema, mod, member, owner_str, nullptr);
+                        index_single_item(db, sema, mod, member, owner_str, nullptr, &qbuf,
+                                          &sig_buf, &dep_set);
                     }
                 }
             } else if (item->kind == WC_ITEM_FN || item->kind == WC_ITEM_STRUCT ||
@@ -621,21 +721,42 @@ void wc_query_db_build(WcQueryDb *db, const WcSemaCtx *sema) {
                 else if (item->kind == WC_ITEM_TYPE_ALIAS) name = item->type_alias.name;
                 else if (item->kind == WC_ITEM_CONST) name = item->const_decl.name;
                 const WcSymbol *sym = wc_sema_find_in_module(mod, name);
-                index_single_item(db, sema, mod, item, WC_STR_EMPTY, sym);
+                index_single_item(db, sema, mod, item, WC_STR_EMPTY, sym, &qbuf, &sig_buf,
+                                  &dep_set);
             }
         }
     }
 
-    // 2. Build reverse dependency edges (`target.rdeps += caller`)
+    wc_map_free(&dep_set);
+    wc_buf_free(&owner_buf);
+    wc_buf_free(&sig_buf);
+    wc_buf_free(&qbuf);
+
+    // 2. Build reverse dependency edges (`target.rdeps += caller`) in O(V + E)
+    usize *last_caller =
+        db->item_count > 0 ? (usize *)calloc(db->item_count, sizeof(usize)) : nullptr;
     for (usize i = 0; i < db->item_count; i++) {
         WcStr caller = db->items[i].qualified_name;
+        bool unique_caller = (db_find_exact(db, caller) == &db->items[i]);
         for (usize d = 0; d < db->items[i].dep_count; d++) {
             WcItemRecord *target = db_find_mut(db, db->items[i].deps[d]);
-            if (target != nullptr) {
+            if (target == nullptr) continue;
+            if (unique_caller && last_caller != nullptr) {
+                usize tidx = (usize)(target - db->items);
+                if (last_caller[tidx] == i + 1) continue;
+                last_caller[tidx] = i + 1;
+                if (target->rdep_count >= target->rdep_cap) {
+                    usize nc = target->rdep_cap == 0 ? 8 : target->rdep_cap * 2;
+                    target->rdeps = (WcStr *)realloc(target->rdeps, nc * sizeof(WcStr));
+                    target->rdep_cap = nc;
+                }
+                target->rdeps[target->rdep_count++] = caller;
+            } else {
                 add_unique_str(&target->rdeps, &target->rdep_count, &target->rdep_cap, caller);
             }
         }
     }
+    free(last_caller);
 }
 
 // --- Persistent `.wc-cache/index.json` Save & Load ---
@@ -672,31 +793,57 @@ static bool j_eat(JsonCur *c, char ch) {
     return false;
 }
 
-static bool j_parse_str(JsonCur *c, WcArena *arena, WcStr *out) {
+static bool j_parse_str_scratch(JsonCur *c, WcBuf *scratch, WcStr *out) {
     j_skip_ws(c);
     if (c->pos >= c->len || c->s[c->pos] != '"') return false;
     c->pos++;
-    WcBuf b;
-    wc_buf_init(&b);
+    usize start = c->pos;
+    // Fast path: scan unescaped prefix in one pass (avoids buffer copy for 99% of strings)
+    while (c->pos < c->len && c->s[c->pos] != '"' && c->s[c->pos] != '\\') {
+        c->pos++;
+    }
+    if (c->pos < c->len && c->s[c->pos] == '"') {
+        *out = (WcStr){.data = c->s + start, .len = c->pos - start};
+        c->pos++;
+        return true;
+    }
+
+    wc_buf_clear(scratch);
+    if (c->pos > start) {
+        wc_buf_push_bytes(scratch, c->s + start, c->pos - start);
+    }
     while (c->pos < c->len && c->s[c->pos] != '"') {
         if (c->s[c->pos] == '\\' && c->pos + 1 < c->len) {
             c->pos++;
             switch (c->s[c->pos]) {
-            case 'n': wc_buf_push_char(&b, '\n'); break;
-            case 'r': wc_buf_push_char(&b, '\r'); break;
-            case 't': wc_buf_push_char(&b, '\t'); break;
-            case '"': wc_buf_push_char(&b, '"'); break;
-            case '\\': wc_buf_push_char(&b, '\\'); break;
-            default: wc_buf_push_char(&b, c->s[c->pos]); break;
+            case 'n': wc_buf_push_char(scratch, '\n'); break;
+            case 'r': wc_buf_push_char(scratch, '\r'); break;
+            case 't': wc_buf_push_char(scratch, '\t'); break;
+            case 'b': wc_buf_push_char(scratch, '\b'); break;
+            case 'f': wc_buf_push_char(scratch, '\f'); break;
+            case '"': wc_buf_push_char(scratch, '"'); break;
+            case '\\': wc_buf_push_char(scratch, '\\'); break;
+            case '/': wc_buf_push_char(scratch, '/'); break;
+            default: wc_buf_push_char(scratch, c->s[c->pos]); break;
             }
             c->pos++;
         } else {
-            wc_buf_push_char(&b, c->s[c->pos++]);
+            usize chunk = c->pos;
+            while (c->pos < c->len && c->s[c->pos] != '"' && c->s[c->pos] != '\\') {
+                c->pos++;
+            }
+            wc_buf_push_bytes(scratch, c->s + chunk, c->pos - chunk);
         }
     }
     if (c->pos < c->len && c->s[c->pos] == '"') c->pos++;
-    *out = wc_arena_str_copy(arena, wc_buf_as_str(&b));
-    wc_buf_free(&b);
+    *out = wc_buf_as_str(scratch);
+    return true;
+}
+
+static bool j_parse_str_arena(JsonCur *c, WcBuf *scratch, WcArena *arena, WcStr *out) {
+    WcStr tmp;
+    if (!j_parse_str_scratch(c, scratch, &tmp)) return false;
+    *out = wc_arena_str_copy(arena, tmp);
     return true;
 }
 
@@ -709,6 +856,21 @@ static bool j_parse_u32(JsonCur *c, u32 *out) {
     }
     *out = (u32)v;
     return true;
+}
+
+static bool j_parse_bool(JsonCur *c, bool *out) {
+    j_skip_ws(c);
+    if (c->pos + 4 <= c->len && memcmp(c->s + c->pos, "true", 4) == 0) {
+        c->pos += 4;
+        *out = true;
+        return true;
+    }
+    if (c->pos + 5 <= c->len && memcmp(c->s + c->pos, "false", 5) == 0) {
+        c->pos += 5;
+        *out = false;
+        return true;
+    }
+    return false;
 }
 
 static void j_skip_val(JsonCur *c) {
@@ -757,37 +919,51 @@ bool wc_query_db_load_cache(WcQueryDb *db, const char *cache_file_path) {
     JsonCur c = {.s = raw, .len = len, .pos = 0};
     if (!j_eat(&c, '{')) { free(raw); return false; }
 
+    WcBuf scratch;
+    wc_buf_init(&scratch);
+    WcMap list_set;
+    wc_map_init(&list_set);
+
     while (c.pos < c.len && !j_eat(&c, '}')) {
         WcStr key;
-        if (!j_parse_str(&c, &db->arena, &key) || !j_eat(&c, ':')) break;
-        if (wc_str_eq_cstr(key, "items") && j_eat(&c, '[')) {
+        if (!j_parse_str_scratch(&c, &scratch, &key) || !j_eat(&c, ':')) break;
+        if (wc_str_eq_cstr(key, "item_count")) {
+            u32 expected_count = 0;
+            if (j_parse_u32(&c, &expected_count) && expected_count > 0) {
+                db_reserve_items(db, db->item_count + (usize)expected_count);
+            }
+        } else if (wc_str_eq_cstr(key, "items") && j_eat(&c, '[')) {
             while (c.pos < c.len && !j_eat(&c, ']')) {
                 if (!j_eat(&c, '{')) break;
                 WcItemRecord rec = {0};
                 while (c.pos < c.len && !j_eat(&c, '}')) {
                     WcStr fk;
-                    if (!j_parse_str(&c, &db->arena, &fk) || !j_eat(&c, ':')) break;
+                    if (!j_parse_str_scratch(&c, &scratch, &fk) || !j_eat(&c, ':')) break;
                     if (wc_str_eq_cstr(fk, "id")) {
-                        j_parse_str(&c, &db->arena, &rec.qualified_name);
+                        j_parse_str_arena(&c, &scratch, &db->arena, &rec.qualified_name);
                     } else if (wc_str_eq_cstr(fk, "name")) {
-                        j_parse_str(&c, &db->arena, &rec.short_name);
+                        j_parse_str_arena(&c, &scratch, &db->arena, &rec.short_name);
                     } else if (wc_str_eq_cstr(fk, "module")) {
-                        j_parse_str(&c, &db->arena, &rec.module_name);
+                        j_parse_str_arena(&c, &scratch, &db->arena, &rec.module_name);
                     } else if (wc_str_eq_cstr(fk, "kind")) {
-                        j_parse_str(&c, &db->arena, &rec.kind_name);
+                        j_parse_str_arena(&c, &scratch, &db->arena, &rec.kind_name);
                     } else if (wc_str_eq_cstr(fk, "file")) {
-                        j_parse_str(&c, &db->arena, &rec.file_path);
+                        j_parse_str_arena(&c, &scratch, &db->arena, &rec.file_path);
+                    } else if (wc_str_eq_cstr(fk, "doc")) {
+                        j_parse_str_arena(&c, &scratch, &db->arena, &rec.doc);
                     } else if (wc_str_eq_cstr(fk, "signature")) {
-                        j_parse_str(&c, &db->arena, &rec.signature);
+                        j_parse_str_arena(&c, &scratch, &db->arena, &rec.signature);
+                    } else if (wc_str_eq_cstr(fk, "pub")) {
+                        if (!j_parse_bool(&c, &rec.is_pub)) j_skip_val(&c);
                     } else if (wc_str_eq_cstr(fk, "sig_hash")) {
                         WcStr h;
-                        if (j_parse_str(&c, &db->arena, &h) && h.len <= 64) {
+                        if (j_parse_str_scratch(&c, &scratch, &h) && h.len <= 64) {
                             memcpy(rec.sig_hash, h.data, h.len);
                             rec.sig_hash[h.len] = '\0';
                         }
                     } else if (wc_str_eq_cstr(fk, "body_hash")) {
                         WcStr h;
-                        if (j_parse_str(&c, &db->arena, &h) && h.len <= 64) {
+                        if (j_parse_str_scratch(&c, &scratch, &h) && h.len <= 64) {
                             memcpy(rec.body_hash, h.data, h.len);
                             rec.body_hash[h.len] = '\0';
                         }
@@ -795,19 +971,32 @@ bool wc_query_db_load_cache(WcQueryDb *db, const char *cache_file_path) {
                         j_parse_u32(&c, &rec.line);
                     } else if (wc_str_eq_cstr(fk, "col")) {
                         j_parse_u32(&c, &rec.col);
+                    } else if (wc_str_eq_cstr(fk, "span") && j_eat(&c, '{')) {
+                        while (c.pos < c.len && !j_eat(&c, '}')) {
+                            WcStr sk;
+                            if (!j_parse_str_scratch(&c, &scratch, &sk) || !j_eat(&c, ':')) break;
+                            if (wc_str_eq_cstr(sk, "start")) j_parse_u32(&c, &rec.span.start);
+                            else if (wc_str_eq_cstr(sk, "end")) j_parse_u32(&c, &rec.span.end);
+                            else j_skip_val(&c);
+                            j_eat(&c, ',');
+                        }
                     } else if (wc_str_eq_cstr(fk, "deps") && j_eat(&c, '[')) {
+                        wc_map_clear(&list_set);
                         while (c.pos < c.len && !j_eat(&c, ']')) {
                             WcStr dv;
-                            if (j_parse_str(&c, &db->arena, &dv)) {
-                                add_unique_str(&rec.deps, &rec.dep_count, &rec.dep_cap, dv);
+                            if (j_parse_str_arena(&c, &scratch, &db->arena, &dv)) {
+                                add_unique_str_set(&rec.deps, &rec.dep_count, &rec.dep_cap,
+                                                   &list_set, dv);
                             }
                             j_eat(&c, ',');
                         }
                     } else if (wc_str_eq_cstr(fk, "rdeps") && j_eat(&c, '[')) {
+                        wc_map_clear(&list_set);
                         while (c.pos < c.len && !j_eat(&c, ']')) {
                             WcStr rv;
-                            if (j_parse_str(&c, &db->arena, &rv)) {
-                                add_unique_str(&rec.rdeps, &rec.rdep_count, &rec.rdep_cap, rv);
+                            if (j_parse_str_arena(&c, &scratch, &db->arena, &rv)) {
+                                add_unique_str_set(&rec.rdeps, &rec.rdep_count, &rec.rdep_cap,
+                                                   &list_set, rv);
                             }
                             j_eat(&c, ',');
                         }
@@ -818,6 +1007,9 @@ bool wc_query_db_load_cache(WcQueryDb *db, const char *cache_file_path) {
                 }
                 if (rec.qualified_name.len > 0) {
                     db_add_record(db, rec);
+                } else {
+                    free(rec.deps);
+                    free(rec.rdeps);
                 }
                 j_eat(&c, ',');
             }
@@ -827,38 +1019,45 @@ bool wc_query_db_load_cache(WcQueryDb *db, const char *cache_file_path) {
         j_eat(&c, ',');
     }
 
+    wc_map_free(&list_set);
+    wc_buf_free(&scratch);
     free(raw);
     return true;
 }
 
 // --- Blood-Inspired Impact & Blast-Radius Computation ---
 
-static void collect_blast_bfs(const WcQueryDb *db, WcStr root_name, WcStr **blast, usize *count,
-                              usize *cap) {
-    // BFS over reverse dependency graph
+static void collect_blast_bfs(const WcQueryDb *db, WcStr root_name, WcMap *visited_idx,
+                              WcMap *blast_set, WcStr **blast, usize *count, usize *cap) {
+    // O(V + E) BFS over reverse dependency graph using O(1) hash sets
+    const WcItemRecord *root_rec = db_find_exact(db, root_name);
+    if (root_rec == nullptr) return;
+    usize root_idx = (usize)(root_rec - db->items);
+    if (wc_map_has(visited_idx, (u64)root_idx)) return;
+    wc_map_put(visited_idx, (u64)root_idx, (void *)1);
+
     usize q_head = 0;
     usize q_tail = 0;
     usize q_cap = 32;
-    WcStr *queue = (WcStr *)malloc(q_cap * sizeof(WcStr));
-    queue[q_tail++] = root_name;
+    usize *queue = (usize *)malloc(q_cap * sizeof(usize));
+    queue[q_tail++] = root_idx;
 
     while (q_head < q_tail) {
-        WcStr cur = queue[q_head++];
-        const WcItemRecord *rec = wc_query_db_find(db, cur);
-        if (rec == nullptr) continue;
+        const WcItemRecord *rec = &db->items[queue[q_head++]];
         for (usize i = 0; i < rec->rdep_count; i++) {
             WcStr dep = rec->rdeps[i];
-            bool seen = false;
-            for (usize j = 0; j < *count; j++) {
-                if (wc_str_eq((*blast)[j], dep)) { seen = true; break; }
-            }
-            if (!seen) {
-                add_unique_str(blast, count, cap, dep);
-                if (q_tail >= q_cap) {
-                    q_cap *= 2;
-                    queue = (WcStr *)realloc(queue, q_cap * sizeof(WcStr));
+            (void)add_unique_str_set(blast, count, cap, blast_set, dep);
+            const WcItemRecord *dep_rec = db_find_exact(db, dep);
+            if (dep_rec != nullptr) {
+                usize dep_idx = (usize)(dep_rec - db->items);
+                if (!wc_map_has(visited_idx, (u64)dep_idx)) {
+                    wc_map_put(visited_idx, (u64)dep_idx, (void *)1);
+                    if (q_tail >= q_cap) {
+                        q_cap *= 2;
+                        queue = (usize *)realloc(queue, q_cap * sizeof(usize));
+                    }
+                    queue[q_tail++] = dep_idx;
                 }
-                queue[q_tail++] = dep;
             }
         }
     }
@@ -869,15 +1068,23 @@ void wc_query_compute_impact(const WcQueryDb *old_db, const WcQueryDb *new_db,
                              WcImpactReport *out_report) {
     memset(out_report, 0, sizeof(*out_report));
 
-    usize chg_cap = 16;
-    out_report->changes = (WcImpactChange *)calloc(chg_cap, sizeof(WcImpactChange));
+    usize chg_cap = 0;
     usize blast_cap = 0;
     usize recheck_cap = 0;
+
+    WcMap blast_set;
+    WcMap recheck_set;
+    WcMap visited_old;
+    WcMap visited_new;
+    wc_map_init(&blast_set);
+    wc_map_init(&recheck_set);
+    wc_map_init(&visited_old);
+    wc_map_init(&visited_new);
 
     // 1. Compare items in `new_db` against `old_db`
     for (usize i = 0; i < new_db->item_count; i++) {
         const WcItemRecord *nr = &new_db->items[i];
-        const WcItemRecord *or_ = wc_query_db_find(old_db, nr->qualified_name);
+        const WcItemRecord *or_ = db_find_exact(old_db, nr->qualified_name);
 
         WcItemChangeKind ck = WC_CHG_UNCHANGED;
         if (or_ == nullptr) {
@@ -890,7 +1097,7 @@ void wc_query_compute_impact(const WcQueryDb *old_db, const WcQueryDb *new_db,
 
         if (ck != WC_CHG_UNCHANGED) {
             if (out_report->change_count >= chg_cap) {
-                chg_cap *= 2;
+                chg_cap = chg_cap == 0 ? 16 : chg_cap * 2;
                 out_report->changes =
                     (WcImpactChange *)realloc(out_report->changes, chg_cap * sizeof(WcImpactChange));
             }
@@ -903,16 +1110,19 @@ void wc_query_compute_impact(const WcQueryDb *old_db, const WcQueryDb *new_db,
             memcpy(chg.new_body_hash, nr->body_hash, 65);
             out_report->changes[out_report->change_count++] = chg;
 
-            add_unique_str(&out_report->requires_recheck, &out_report->requires_recheck_count,
-                           &recheck_cap, nr->qualified_name);
+            (void)add_unique_str_set(&out_report->requires_recheck,
+                                     &out_report->requires_recheck_count, &recheck_cap,
+                                     &recheck_set, nr->qualified_name);
 
             // ONLY interface changes propagate into the downstream blast radius!
             // Body-only changes stay strictly isolated to the edited item!
             if (ck == WC_CHG_INTERFACE_CHANGED) {
-                collect_blast_bfs(old_db, nr->qualified_name, &out_report->blast_radius,
-                                  &out_report->blast_radius_count, &blast_cap);
-                collect_blast_bfs(new_db, nr->qualified_name, &out_report->blast_radius,
-                                  &out_report->blast_radius_count, &blast_cap);
+                collect_blast_bfs(old_db, nr->qualified_name, &visited_old, &blast_set,
+                                  &out_report->blast_radius, &out_report->blast_radius_count,
+                                  &blast_cap);
+                collect_blast_bfs(new_db, nr->qualified_name, &visited_new, &blast_set,
+                                  &out_report->blast_radius, &out_report->blast_radius_count,
+                                  &blast_cap);
             }
         }
     }
@@ -920,9 +1130,9 @@ void wc_query_compute_impact(const WcQueryDb *old_db, const WcQueryDb *new_db,
     // 2. Detect removed items (they invalidate all their old reverse dependents!)
     for (usize i = 0; i < old_db->item_count; i++) {
         const WcItemRecord *or_ = &old_db->items[i];
-        if (wc_query_db_find(new_db, or_->qualified_name) == nullptr) {
+        if (db_find_exact(new_db, or_->qualified_name) == nullptr) {
             if (out_report->change_count >= chg_cap) {
-                chg_cap *= 2;
+                chg_cap = chg_cap == 0 ? 16 : chg_cap * 2;
                 out_report->changes =
                     (WcImpactChange *)realloc(out_report->changes, chg_cap * sizeof(WcImpactChange));
             }
@@ -931,16 +1141,22 @@ void wc_query_compute_impact(const WcQueryDb *old_db, const WcQueryDb *new_db,
             memcpy(chg.old_body_hash, or_->body_hash, 65);
             out_report->changes[out_report->change_count++] = chg;
 
-            collect_blast_bfs(old_db, or_->qualified_name, &out_report->blast_radius,
-                              &out_report->blast_radius_count, &blast_cap);
+            collect_blast_bfs(old_db, or_->qualified_name, &visited_old, &blast_set,
+                              &out_report->blast_radius, &out_report->blast_radius_count,
+                              &blast_cap);
         }
     }
 
     // Everything in blast_radius must also be re-checked
     for (usize i = 0; i < out_report->blast_radius_count; i++) {
-        add_unique_str(&out_report->requires_recheck, &out_report->requires_recheck_count,
-                       &recheck_cap, out_report->blast_radius[i]);
+        (void)add_unique_str_set(&out_report->requires_recheck, &out_report->requires_recheck_count,
+                                 &recheck_cap, &recheck_set, out_report->blast_radius[i]);
     }
+
+    wc_map_free(&visited_new);
+    wc_map_free(&visited_old);
+    wc_map_free(&recheck_set);
+    wc_map_free(&blast_set);
 }
 
 void wc_impact_report_free(WcImpactReport *report) {

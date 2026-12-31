@@ -50,13 +50,13 @@ void *wc_arena_alloc_aligned(WcArena *arena, usize size, usize align) {
     if (size == 0) {
         size = 1;
     }
-    if (align < 8) {
-        align = 8;
+    if (align == 0) {
+        align = 1;
     }
 
     if (arena->current != nullptr) {
         usize aligned_offset = align_up(arena->current->used, align);
-        if (aligned_offset + size <= arena->current->cap) {
+        if (aligned_offset <= arena->current->cap && size <= arena->current->cap - aligned_offset) {
             void *ptr = arena->current->data + aligned_offset;
             arena->current->used = aligned_offset + size;
             arena->total_allocated += size;
@@ -66,7 +66,8 @@ void *wc_arena_alloc_aligned(WcArena *arena, usize size, usize align) {
         while (arena->current->next != nullptr) {
             arena->current = arena->current->next;
             aligned_offset = align_up(arena->current->used, align);
-            if (aligned_offset + size <= arena->current->cap) {
+            if (aligned_offset <= arena->current->cap &&
+                size <= arena->current->cap - aligned_offset) {
                 void *ptr = arena->current->data + aligned_offset;
                 arena->current->used = aligned_offset + size;
                 arena->total_allocated += size;
@@ -75,7 +76,7 @@ void *wc_arena_alloc_aligned(WcArena *arena, usize size, usize align) {
         }
     }
 
-    usize needed = size + align;
+    usize needed = size + (align - 1);
     usize chunk_cap = WC_MAX(arena->default_chunk_size, needed);
     WcArenaChunk *chunk = arena_new_chunk(chunk_cap);
     if (arena->head == nullptr) {
@@ -132,12 +133,19 @@ void wc_buf_clear(WcBuf *buf) {
 }
 
 void wc_buf_reserve(WcBuf *buf, usize extra) {
+    if (extra > SIZE_MAX - buf->len - 1) {
+        WC_PANIC("buffer size overflow");
+    }
     usize needed = buf->len + extra + 1;
     if (needed <= buf->cap) {
         return;
     }
     usize new_cap = buf->cap == 0 ? 128 : buf->cap;
     while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = needed;
+            break;
+        }
         new_cap *= 2;
     }
     char *new_data = (char *)realloc(buf->data, new_cap);
@@ -177,15 +185,46 @@ void wc_buf_push_cstr(WcBuf *buf, const char *cstr) {
 void wc_buf_printf(WcBuf *buf, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
+
+    usize avail = buf->cap > buf->len ? buf->cap - buf->len : 0;
+    if (avail >= 64) {
+        va_list copy;
+        va_copy(copy, args);
+        int n = vsnprintf(buf->data + buf->len, avail, fmt, args);
+        va_end(args);
+        if (n < 0) {
+            va_end(copy);
+            buf->data[buf->len] = '\0';
+            return;
+        }
+        if ((usize)n < avail) {
+            va_end(copy);
+            buf->len += (usize)n;
+            return;
+        }
+        wc_buf_reserve(buf, (usize)n);
+        vsnprintf(buf->data + buf->len, (usize)n + 1, fmt, copy);
+        va_end(copy);
+        buf->len += (usize)n;
+        return;
+    }
+
+    char stack_buf[256];
     va_list copy;
     va_copy(copy, args);
-    int n = vsnprintf(nullptr, 0, fmt, args);
+    int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, args);
     va_end(args);
 
     if (n < 0) {
         va_end(copy);
         return;
     }
+    if ((usize)n < sizeof(stack_buf)) {
+        va_end(copy);
+        wc_buf_push_bytes(buf, stack_buf, (usize)n);
+        return;
+    }
+
     wc_buf_reserve(buf, (usize)n);
     vsnprintf(buf->data + buf->len, (usize)n + 1, fmt, copy);
     va_end(copy);
@@ -193,37 +232,49 @@ void wc_buf_printf(WcBuf *buf, const char *fmt, ...) {
 }
 
 void wc_buf_push_json_str(WcBuf *buf, WcStr s) {
+    wc_buf_reserve(buf, s.len + 2);
     wc_buf_push_char(buf, '"');
-    for (usize i = 0; i < s.len; i++) {
-        u8 c = (u8)s.data[i];
-        switch (c) {
+    usize i = 0;
+    while (i < s.len) {
+        usize run_start = i;
+        while (i < s.len) {
+            u8 ch = (u8)s.data[i];
+            if (ch < 0x20 || ch == '"' || ch == '\\') {
+                break;
+            }
+            i++;
+        }
+        if (i > run_start) {
+            wc_buf_push_bytes(buf, s.data + run_start, i - run_start);
+        }
+        if (i >= s.len) {
+            break;
+        }
+        u8 esc = (u8)s.data[i++];
+        switch (esc) {
         case '"':
-            wc_buf_push_cstr(buf, "\\\"");
+            wc_buf_push_bytes(buf, "\\\"", 2);
             break;
         case '\\':
-            wc_buf_push_cstr(buf, "\\\\");
+            wc_buf_push_bytes(buf, "\\\\", 2);
             break;
         case '\b':
-            wc_buf_push_cstr(buf, "\\b");
+            wc_buf_push_bytes(buf, "\\b", 2);
             break;
         case '\f':
-            wc_buf_push_cstr(buf, "\\f");
+            wc_buf_push_bytes(buf, "\\f", 2);
             break;
         case '\n':
-            wc_buf_push_cstr(buf, "\\n");
+            wc_buf_push_bytes(buf, "\\n", 2);
             break;
         case '\r':
-            wc_buf_push_cstr(buf, "\\r");
+            wc_buf_push_bytes(buf, "\\r", 2);
             break;
         case '\t':
-            wc_buf_push_cstr(buf, "\\t");
+            wc_buf_push_bytes(buf, "\\t", 2);
             break;
         default:
-            if (c < 0x20) {
-                wc_buf_printf(buf, "\\u%04x", (unsigned)c);
-            } else {
-                wc_buf_push_char(buf, (char)c);
-            }
+            wc_buf_printf(buf, "\\u%04x", (unsigned)esc);
             break;
         }
     }

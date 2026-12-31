@@ -47,6 +47,7 @@ static void render_record_json(const WcItemRecord *r, WcBuf *out) {
 }
 
 void wc_query_render_index_json(const WcQueryDb *db, WcBuf *out) {
+    wc_buf_reserve(out, db->item_count * 256 + 64);
     wc_buf_printf(out, "{\"version\":1,\"item_count\":%zu,\"items\":[", db->item_count);
     for (usize i = 0; i < db->item_count; i++) {
         if (i > 0) wc_buf_push_char(out, ',');
@@ -64,6 +65,7 @@ bool wc_query_render_symbol_json(const WcQueryDb *db, WcStr name, WcBuf *out) {
         return false;
     }
 
+    wc_buf_reserve(out, 512);
     wc_buf_push_cstr(out, "{\"found\":true,\"symbol\":");
     render_record_json(r, out);
 
@@ -73,19 +75,20 @@ bool wc_query_render_symbol_json(const WcQueryDb *db, WcStr name, WcBuf *out) {
         if (ty->kind == WC_TY_STRUCT) {
             wc_buf_printf(out, ",\"layout\":{\"is_copy\":%s,\"fields\":[",
                           ty->strukt.is_copy ? "true" : "false");
+            WcBuf tb;
+            wc_buf_init(&tb);
             for (usize i = 0; i < ty->strukt.field_count; i++) {
                 if (i > 0) wc_buf_push_char(out, ',');
-                WcBuf tb;
-                wc_buf_init(&tb);
+                wc_buf_clear(&tb);
                 wc_ty_format(ty->strukt.fields[i].type, &tb);
-                wc_buf_printf(out, "{\"name\":");
+                wc_buf_push_cstr(out, "{\"name\":");
                 wc_buf_push_json_str(out, ty->strukt.fields[i].name);
                 wc_buf_printf(out, ",\"pub\":%s,\"type\":",
                               ty->strukt.fields[i].is_pub ? "true" : "false");
                 wc_buf_push_json_str(out, wc_buf_as_str(&tb));
                 wc_buf_push_char(out, '}');
-                wc_buf_free(&tb);
             }
+            wc_buf_free(&tb);
             wc_buf_push_cstr(out, "]}");
         } else if (ty->kind == WC_TY_ENUM) {
             wc_buf_printf(out, ",\"layout\":{\"is_copy\":%s,\"variants\":[",
@@ -118,6 +121,8 @@ bool wc_query_render_slice_json(const WcQueryDb *db, const WcSourceMgr *sources,
     if (sf != nullptr && r->span.start <= r->span.end && r->span.end <= sf->content.len) {
         src_slice = wc_str_slice(sf->content.data, r->span.start, r->span.end);
     }
+
+    wc_buf_reserve(out, 512 + src_slice.len + (r->dep_count + r->rdep_count) * 160);
 
     wc_buf_push_cstr(out, "{\"found\":true,\"target\":{\"id\":");
     wc_buf_push_json_str(out, r->qualified_name);
@@ -193,8 +198,9 @@ static bool span_contains(WcSpan s, u32 off) {
     return off >= s.start && off <= s.end;
 }
 
-static bool is_narrower(WcSpan cand, WcSpan cur) {
-    if (cur.end == 0 && cur.start == 0) return true;
+static bool is_narrower(bool has_best, WcSpan cand, WcSpan cur) {
+    if (!has_best) return true;
+    if (cand.end < cand.start || cur.end < cur.start) return false;
     return (cand.end - cand.start) <= (cur.end - cur.start);
 }
 
@@ -235,7 +241,7 @@ static void inspect_expr(InspectCtx *ic, const WcExpr *e) {
     if (e == nullptr || !span_contains(e->span, ic->offset)) return;
 
     WcSemType *ty = wc_sema_get_expr_type(ic->sema, e);
-    if (is_narrower(e->span, ic->best_span)) {
+    if (is_narrower(ic->best_expr != nullptr, e->span, ic->best_span)) {
         ic->best_expr = e;
         ic->best_span = e->span;
         ic->node_kind = expr_kind_name(e->kind);
@@ -344,11 +350,11 @@ static void inspect_block(InspectCtx *ic, const WcBlock *b) {
 
 bool wc_query_render_inspect_json(const WcSemaCtx *sema, const WcSemModule *mod,
                                   const WcSourceMgr *sources, u32 byte_offset, WcBuf *out) {
-    const WcSourceFile *sf = wc_source_mgr_get(sources, mod->file_id);
+    const WcSourceFile *sf = mod != nullptr ? wc_source_mgr_get(sources, mod->file_id) : nullptr;
     WcLoc loc = wc_source_file_loc(sf, byte_offset);
 
     InspectCtx ic = {.sema = sema, .sf = sf, .offset = byte_offset};
-    if (mod->ast != nullptr) {
+    if (mod != nullptr && mod->ast != nullptr) {
         for (usize i = 0; i < mod->ast->item_count; i++) {
             const WcItem *item = mod->ast->items[i];
             if (!span_contains(item->span, byte_offset)) continue;
@@ -370,6 +376,7 @@ bool wc_query_render_inspect_json(const WcSemaCtx *sema, const WcSemModule *mod,
         }
     }
 
+    wc_buf_reserve(out, 256);
     wc_buf_push_cstr(out, "{\"found\":");
     wc_buf_push_cstr(out, ic.best_expr != nullptr ? "true" : "false");
     wc_buf_printf(out, ",\"offset\":%u,\"line\":%u,\"col\":%u", byte_offset, loc.line, loc.col);
@@ -396,7 +403,8 @@ bool wc_query_render_inspect_json(const WcSemaCtx *sema, const WcSemModule *mod,
     for (usize i = 0; i < ic.defer_count; i++) {
         if (i > 0) wc_buf_push_char(out, ',');
         WcStr dtxt = WC_STR_EMPTY;
-        if (sf != nullptr && ic.active_defers[i].end <= sf->content.len) {
+        if (sf != nullptr && ic.active_defers[i].start <= ic.active_defers[i].end &&
+            ic.active_defers[i].end <= sf->content.len) {
             dtxt = wc_str_slice(sf->content.data, ic.active_defers[i].start,
                                 ic.active_defers[i].end);
         }
@@ -423,6 +431,8 @@ static const char *change_kind_str(WcItemChangeKind k) {
 void wc_query_render_impact_json(const WcImpactReport *report, const WcDiagEngine *diags,
                                  WcBuf *out) {
     bool ok = (diags == nullptr || diags->error_count == 0);
+    wc_buf_reserve(out, 256 + report->change_count * 200 +
+                            (report->blast_radius_count + report->requires_recheck_count) * 48);
     wc_buf_printf(out, "{\"ok\":%s,\"elapsed_ms\":%.3f,\"changed_items\":[",
                   ok ? "true" : "false", report->elapsed_ms);
     for (usize i = 0; i < report->change_count; i++) {

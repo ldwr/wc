@@ -1,5 +1,7 @@
 #include "ast/ast.h"
 
+#define PUSH_LIT(buf, lit) wc_buf_push_bytes((buf), (lit), sizeof(lit) - 1)
+
 static void emit_span(WcSpan span, WcBuf *out) {
     wc_buf_printf(out, "{\"start\":%u,\"end\":%u}", span.start, span.end);
 }
@@ -44,18 +46,27 @@ static void emit_type(const WcType *t, WcBuf *out) {
         emit_path(&t->path, out);
         break;
     case WC_TYPE_REF:
-        wc_buf_printf(out, "\"kind\":\"Ref\",\"mut\":%s,\"inner\":",
-                      t->ref.is_mut ? "true" : "false");
+        if (t->ref.is_mut) {
+            PUSH_LIT(out, "\"kind\":\"Ref\",\"mut\":true,\"inner\":");
+        } else {
+            PUSH_LIT(out, "\"kind\":\"Ref\",\"mut\":false,\"inner\":");
+        }
         emit_type(t->ref.inner, out);
         break;
     case WC_TYPE_PTR:
-        wc_buf_printf(out, "\"kind\":\"Ptr\",\"mut\":%s,\"inner\":",
-                      t->ptr.is_mut ? "true" : "false");
+        if (t->ptr.is_mut) {
+            PUSH_LIT(out, "\"kind\":\"Ptr\",\"mut\":true,\"inner\":");
+        } else {
+            PUSH_LIT(out, "\"kind\":\"Ptr\",\"mut\":false,\"inner\":");
+        }
         emit_type(t->ptr.inner, out);
         break;
     case WC_TYPE_SLICE:
-        wc_buf_printf(out, "\"kind\":\"Slice\",\"mut\":%s,\"elem\":",
-                      t->slice.is_mut ? "true" : "false");
+        if (t->slice.is_mut) {
+            PUSH_LIT(out, "\"kind\":\"Slice\",\"mut\":true,\"elem\":");
+        } else {
+            PUSH_LIT(out, "\"kind\":\"Slice\",\"mut\":false,\"elem\":");
+        }
         emit_type(t->slice.elem, out);
         break;
     case WC_TYPE_ARRAY:
@@ -103,8 +114,11 @@ static void emit_pat(const WcPat *p, WcBuf *out) {
         wc_buf_push_cstr(out, "\"kind\":\"Wildcard\"");
         break;
     case WC_PAT_BINDING:
-        wc_buf_printf(out, "\"kind\":\"Binding\",\"mut\":%s,\"name\":",
-                      p->binding.is_mut ? "true" : "false");
+        if (p->binding.is_mut) {
+            PUSH_LIT(out, "\"kind\":\"Binding\",\"mut\":true,\"name\":");
+        } else {
+            PUSH_LIT(out, "\"kind\":\"Binding\",\"mut\":false,\"name\":");
+        }
         wc_buf_push_json_str(out, p->binding.name);
         break;
     case WC_PAT_LITERAL:
@@ -124,8 +138,11 @@ static void emit_pat(const WcPat *p, WcBuf *out) {
         }
         break;
     case WC_PAT_RANGE:
-        wc_buf_printf(out, "\"kind\":\"Range\",\"inclusive\":%s,\"start\":",
-                      p->range.inclusive ? "true" : "false");
+        if (p->range.inclusive) {
+            PUSH_LIT(out, "\"kind\":\"Range\",\"inclusive\":true,\"start\":");
+        } else {
+            PUSH_LIT(out, "\"kind\":\"Range\",\"inclusive\":false,\"start\":");
+        }
         emit_expr(p->range.start, out);
         wc_buf_push_cstr(out, ",\"end\":");
         emit_expr(p->range.end, out);
@@ -199,7 +216,11 @@ static void emit_expr(const WcExpr *e, WcBuf *out) {
         wc_buf_push_char(out, ']');
         break;
     case WC_EXPR_BOOL:
-        wc_buf_printf(out, "\"kind\":\"Bool\",\"value\":%s", e->bool_val ? "true" : "false");
+        if (e->bool_val) {
+            PUSH_LIT(out, "\"kind\":\"Bool\",\"value\":true");
+        } else {
+            PUSH_LIT(out, "\"kind\":\"Bool\",\"value\":false");
+        }
         break;
     case WC_EXPR_NONE:
         wc_buf_push_cstr(out, "\"kind\":\"None\"");
@@ -367,8 +388,11 @@ static void emit_stmt(const WcStmt *s, WcBuf *out) {
         wc_buf_push_cstr(out, "\"kind\":\"Error\"");
         break;
     case WC_STMT_VAR:
-        wc_buf_printf(out, "\"kind\":\"Var\",\"mut\":%s,\"name\":",
-                      s->var_decl.is_mut ? "true" : "false");
+        if (s->var_decl.is_mut) {
+            PUSH_LIT(out, "\"kind\":\"Var\",\"mut\":true,\"name\":");
+        } else {
+            PUSH_LIT(out, "\"kind\":\"Var\",\"mut\":false,\"name\":");
+        }
         wc_buf_push_json_str(out, s->var_decl.name);
         wc_buf_push_cstr(out, ",\"type\":");
         emit_type(s->var_decl.type, out);
@@ -440,6 +464,10 @@ static void emit_str_array(const WcStr *arr, usize count, WcBuf *out) {
 }
 
 static void emit_item(const WcItem *item, WcBuf *out) {
+    if (item == nullptr) {
+        PUSH_LIT(out, "null");
+        return;
+    }
     wc_buf_push_char(out, '{');
     switch (item->kind) {
     case WC_ITEM_ERROR:
@@ -474,9 +502,16 @@ static void emit_item(const WcItem *item, WcBuf *out) {
             const WcParam *p = &item->fn_decl.params[i];
             wc_buf_push_cstr(out, "{\"name\":");
             wc_buf_push_json_str(out, p->name);
-            wc_buf_printf(out, ",\"mut\":%s,\"is_self\":%s,\"type\":",
-                          (p->is_mut || p->self_mut) ? "true" : "false",
-                          p->is_self ? "true" : "false");
+            if (p->is_mut || p->self_mut) {
+                PUSH_LIT(out, ",\"mut\":true");
+            } else {
+                PUSH_LIT(out, ",\"mut\":false");
+            }
+            if (p->is_self) {
+                PUSH_LIT(out, ",\"is_self\":true,\"type\":");
+            } else {
+                PUSH_LIT(out, ",\"is_self\":false,\"type\":");
+            }
             emit_type(p->type, out);
             wc_buf_push_char(out, '}');
         }
@@ -499,7 +534,11 @@ static void emit_item(const WcItem *item, WcBuf *out) {
         for (usize i = 0; i < item->struct_decl.field_count; i++) {
             if (i > 0) wc_buf_push_char(out, ',');
             const WcStructField *f = &item->struct_decl.fields[i];
-            wc_buf_printf(out, "{\"pub\":%s,\"name\":", f->is_pub ? "true" : "false");
+            if (f->is_pub) {
+                PUSH_LIT(out, "{\"pub\":true,\"name\":");
+            } else {
+                PUSH_LIT(out, "{\"pub\":false,\"name\":");
+            }
             wc_buf_push_json_str(out, f->name);
             wc_buf_push_cstr(out, ",\"type\":");
             emit_type(f->type, out);
@@ -626,6 +665,9 @@ static void emit_item(const WcItem *item, WcBuf *out) {
 }
 
 void wc_ast_render_json(const WcModule *mod, const WcSourceMgr *sources, WcBuf *out) {
+    if (mod == nullptr || out == nullptr) {
+        return;
+    }
     const WcSourceFile *f = wc_source_mgr_get(sources, mod->file_id);
     wc_buf_push_cstr(out, "{\"kind\":\"Module\",\"file\":");
     wc_buf_push_json_str(out, f != nullptr ? f->path : WC_STR_EMPTY);

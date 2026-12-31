@@ -41,53 +41,54 @@ typedef struct WcFnChecker {
 
     u32 scope_depth;
     u32 loop_depth;
+    u32 defer_depth;
     u32 unsafe_depth;
     bool in_borrow_context; // true when evaluating `&expr`, `&mut expr`, or `{expr}` interp
 } WcFnChecker;
 
-static WcDiag *emit_err(WcFnChecker *fc, const char *code, WcSpan span, const char *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
+static WcDiag *emit_diag_v(WcFnChecker *fc, WcDiagSeverity sev, const char *code, WcSpan span,
+                           const char *fmt, va_list args) {
+    char stack_buf[512];
     va_list copy;
     va_copy(copy, args);
-    int n = vsnprintf(nullptr, 0, fmt, args);
-    va_end(args);
+    int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, args);
 
-    char *buf = (char *)wc_arena_alloc_aligned(&fc->ctx->arena, (usize)(n > 0 ? n : 0) + 1, 1);
-    if (n > 0) {
-        vsnprintf(buf, (usize)n + 1, fmt, copy);
+    WcDiag *d = nullptr;
+    if (n >= 0 && (usize)n < sizeof(stack_buf)) {
+        d = wc_diag_emit(fc->ctx->diags, sev, code, span, "%s", stack_buf);
+    } else if (n > 0) {
+        char *heap_buf = (char *)malloc((usize)n + 1);
+        if (heap_buf == nullptr) {
+            va_end(copy);
+            WC_PANIC("out of memory formatting diagnostic");
+        }
+        vsnprintf(heap_buf, (usize)n + 1, fmt, copy);
+        d = wc_diag_emit(fc->ctx->diags, sev, code, span, "%s", heap_buf);
+        free(heap_buf);
     } else {
-        buf[0] = '\0';
+        d = wc_diag_emit(fc->ctx->diags, sev, code, span, "");
     }
     va_end(copy);
 
-    WcDiag *d = wc_diag_emit(fc->ctx->diags, WC_DIAG_ERROR, code, span, "%s", buf);
     if (fc->sym_name.len > 0) {
         wc_diag_set_symbol(fc->ctx->diags, d, fc->sym_name);
     }
     return d;
 }
 
+static WcDiag *emit_err(WcFnChecker *fc, const char *code, WcSpan span, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    WcDiag *d = emit_diag_v(fc, WC_DIAG_ERROR, code, span, fmt, args);
+    va_end(args);
+    return d;
+}
+
 static WcDiag *emit_warn(WcFnChecker *fc, const char *code, WcSpan span, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    va_list copy;
-    va_copy(copy, args);
-    int n = vsnprintf(nullptr, 0, fmt, args);
+    WcDiag *d = emit_diag_v(fc, WC_DIAG_WARNING, code, span, fmt, args);
     va_end(args);
-
-    char *buf = (char *)wc_arena_alloc_aligned(&fc->ctx->arena, (usize)(n > 0 ? n : 0) + 1, 1);
-    if (n > 0) {
-        vsnprintf(buf, (usize)n + 1, fmt, copy);
-    } else {
-        buf[0] = '\0';
-    }
-    va_end(copy);
-
-    WcDiag *d = wc_diag_emit(fc->ctx->diags, WC_DIAG_WARNING, code, span, "%s", buf);
-    if (fc->sym_name.len > 0) {
-        wc_diag_set_symbol(fc->ctx->diags, d, fc->sym_name);
-    }
     return d;
 }
 
@@ -95,7 +96,11 @@ static i32 add_local(WcFnChecker *fc, WcStr name, WcSemType *type, bool is_mut, 
                      WcInitState init_state, WcSpan decl_span, WcSpan var_kw_span) {
     if (fc->local_count >= fc->local_cap) {
         usize nc = fc->local_cap == 0 ? 16 : fc->local_cap * 2;
-        fc->locals = (WcLocalVar *)realloc(fc->locals, nc * sizeof(WcLocalVar));
+        WcLocalVar *grown = (WcLocalVar *)realloc(fc->locals, nc * sizeof(WcLocalVar));
+        if (grown == nullptr) {
+            WC_PANIC("out of memory growing locals table");
+        }
+        fc->locals = grown;
         fc->local_cap = nc;
     }
     i32 id = (i32)fc->local_count++;
@@ -144,10 +149,6 @@ static void pop_scope(WcFnChecker *fc) {
             !wc_str_eq_cstr(v->name, "self")) {
             WcDiag *w = emit_warn(fc, "W0401", v->decl_span, "unused variable `%.*s`",
                                   (int)v->name.len, v->name.data);
-            WcBuf repl;
-            wc_buf_init(&repl);
-            wc_buf_push_char(&repl, '_');
-            wc_buf_push_str(&repl, v->name);
             wc_diag_add_fixit(fc->ctx->diags, w, "prefix variable with `_`", "medium",
                               (WcDiagEdit){
                                   .file_id = v->decl_span.file_id,
@@ -155,7 +156,6 @@ static void pop_scope(WcFnChecker *fc) {
                                   .end = v->decl_span.start,
                                   .replacement = WC_STR_LIT("_"),
                               });
-            wc_buf_free(&repl);
         }
         fc->local_count--;
     }
@@ -337,7 +337,8 @@ static bool place_is_mutable(WcFnChecker *fc, const WcExpr *place, WcLocalVar **
     return true; // Temporary rvalue (e.g., `&mut arena.allocator()`) can be mutably borrowed
 }
 
-static void check_pattern_bind(WcFnChecker *fc, const WcPat *pat, WcSemType *scrut_ty) {
+static void check_pattern_bind(WcFnChecker *fc, const WcPat *pat, WcSemType *scrut_ty,
+                               bool unwrap_option) {
     WcTypeCtx *tc = &fc->ctx->types;
     if (pat == nullptr || scrut_ty == nullptr) return;
 
@@ -346,10 +347,16 @@ static void check_pattern_bind(WcFnChecker *fc, const WcPat *pat, WcSemType *scr
     case WC_PAT_WILDCARD:
         return;
 
-    case WC_PAT_BINDING:
-        add_local(fc, pat->binding.name, scrut_ty, pat->binding.is_mut, false, WC_LOCAL_INIT,
+    case WC_PAT_BINDING: {
+        // Matching an option `?T` with a binding arm (`val => ...`) unwraps to inner `T`.
+        WcSemType *bind_ty = (unwrap_option && scrut_ty->kind == WC_TY_OPTION &&
+                              scrut_ty->option.inner != nullptr)
+                                 ? scrut_ty->option.inner
+                                 : scrut_ty;
+        add_local(fc, pat->binding.name, bind_ty, pat->binding.is_mut, false, WC_LOCAL_INIT,
                   pat->span, (WcSpan){0, 0, 0});
         return;
+    }
 
     case WC_PAT_LITERAL: {
         WcSemType *lt = check_expr(fc, pat->literal.expr, scrut_ty);
@@ -378,7 +385,7 @@ static void check_pattern_bind(WcFnChecker *fc, const WcPat *pat, WcSemType *scr
 
     case WC_PAT_OR:
         for (usize i = 0; i < pat->or_pat.alt_count; i++) {
-            check_pattern_bind(fc, pat->or_pat.alts[i], scrut_ty);
+            check_pattern_bind(fc, pat->or_pat.alts[i], scrut_ty, unwrap_option);
         }
         return;
 
@@ -388,13 +395,13 @@ static void check_pattern_bind(WcFnChecker *fc, const WcPat *pat, WcSemType *scr
             WcStr name = pat->path.path.segments[0];
             if (wc_str_eq_cstr(name, "ok") && scrut_ty->kind == WC_TY_ERROR_UNION) {
                 if (pat->path.arg_count == 1) {
-                    check_pattern_bind(fc, pat->path.args[0], scrut_ty->error_union.ok_type);
+                    check_pattern_bind(fc, pat->path.args[0], scrut_ty->error_union.ok_type, false);
                 }
                 return;
             }
             if (wc_str_eq_cstr(name, "err") && scrut_ty->kind == WC_TY_ERROR_UNION) {
                 if (pat->path.arg_count == 1) {
-                    check_pattern_bind(fc, pat->path.args[0], scrut_ty->error_union.err_type);
+                    check_pattern_bind(fc, pat->path.args[0], scrut_ty->error_union.err_type, false);
                 }
                 return;
             }
@@ -414,27 +421,34 @@ static void check_pattern_bind(WcFnChecker *fc, const WcPat *pat, WcSemType *scr
         }
         for (usize i = 0; i < pat->path.arg_count; i++) {
             WcSemType *pt = i < variant->tuple_count ? variant->tuple_types[i] : tc->t_error;
-            check_pattern_bind(fc, pat->path.args[i], pt);
+            check_pattern_bind(fc, pat->path.args[i], pt, false);
         }
         return;
     }
     }
 }
 
-static void mark_pat_coverage(WcFnChecker *fc, const WcPat *pat, const WcSemType *scrut_ty,
-                              bool *has_wildcard, bool *covered_variants, bool *covered_true,
-                              bool *covered_false, bool *covered_none, bool *covered_ok,
+static void mark_pat_coverage(const WcPat *pat, const WcSemType *scrut_ty, bool *has_wildcard,
+                              bool *covered_variants, bool *covered_true, bool *covered_false,
+                              bool *covered_none, bool *covered_some, bool *covered_ok,
                               bool *covered_err) {
     if (pat == nullptr) return;
     switch (pat->kind) {
     case WC_PAT_WILDCARD:
-    case WC_PAT_BINDING:
         *has_wildcard = true;
+        return;
+    case WC_PAT_BINDING:
+        if (scrut_ty->kind == WC_TY_OPTION) {
+            *covered_some = true;
+        } else {
+            *has_wildcard = true;
+        }
         return;
     case WC_PAT_OR:
         for (usize i = 0; i < pat->or_pat.alt_count; i++) {
-            mark_pat_coverage(fc, pat->or_pat.alts[i], scrut_ty, has_wildcard, covered_variants,
-                              covered_true, covered_false, covered_none, covered_ok, covered_err);
+            mark_pat_coverage(pat->or_pat.alts[i], scrut_ty, has_wildcard, covered_variants,
+                              covered_true, covered_false, covered_none, covered_some, covered_ok,
+                              covered_err);
         }
         return;
     case WC_PAT_LITERAL:
@@ -633,7 +647,8 @@ static WcSemType *check_call(WcFnChecker *fc, const WcExpr *e) {
         }
 
         // Generic function or associated generic method call (`Vec[i64]::new()` or `swap(&mut a, &mut b)`)
-        if (psym != nullptr && psym->kind == WC_SYM_FN && psym->type != nullptr) {
+        if (psym != nullptr && psym->kind == WC_SYM_FN && psym->type != nullptr &&
+            psym->type->kind == WC_TY_FN) {
             wc_map_put(&fc->ctx->expr_defs, (u64)(uintptr_t)e, psym);
             if (psym->type->fn.is_extern && fc->unsafe_depth == 0) {
                 emit_err(fc, "W0310", e->span,
@@ -644,47 +659,58 @@ static WcSemType *check_call(WcFnChecker *fc, const WcExpr *e) {
             WcSemType *fn_ty = psym->type;
             // Handle explicit generic args on path (e.g. `Vec[i64]::new()` or `swap[i64](...)`)
             if (callee->path.generic_arg_count > 0 && psym->generic_param_count > 0) {
+                usize gcount = callee->path.generic_arg_count;
+                WcSemType *gargs_stack[16];
                 WcSemType **gargs =
-                    WC_ARENA_ARRAY(&fc->ctx->arena, WcSemType *, callee->path.generic_arg_count);
-                for (usize g = 0; g < callee->path.generic_arg_count; g++) {
+                    gcount <= 16 ? gargs_stack : (WcSemType **)malloc(gcount * sizeof(WcSemType *));
+                if (gargs == nullptr) WC_PANIC("out of memory checking generic call");
+                for (usize g = 0; g < gcount; g++) {
                     gargs[g] = wc_sema_resolve_type(fc->ctx, fc->mod, callee->path.generic_args[g],
                                                     fc->tparams);
                 }
-                fn_ty = wc_ty_subst(tc, fn_ty, gargs, callee->path.generic_arg_count);
-                usize midx = wc_sema_record_mono(fc->ctx, psym->def_id, gargs,
-                                                 callee->path.generic_arg_count, fn_ty);
+                fn_ty = wc_ty_subst(tc, fn_ty, gargs, gcount);
+                usize midx = wc_sema_record_mono(fc->ctx, psym->def_id, gargs, gcount, fn_ty);
+                if (gargs != gargs_stack) free(gargs);
                 if (midx != SIZE_MAX) {
                     wc_map_put(&fc->ctx->expr_monos, (u64)(uintptr_t)e,
                                (void *)(uintptr_t)(midx + 1));
                 }
             } else if (psym->generic_param_count > 0) {
                 // Infer generic args from call arguments!
+                usize gcount = psym->generic_param_count;
+                usize acount = e->call.arg_count;
+                WcSemType *inferred_stack[16];
                 WcSemType **inferred =
-                    WC_ARENA_ARRAY(&fc->ctx->arena, WcSemType *, psym->generic_param_count);
-                WcSemType **arg_types =
-                    e->call.arg_count > 0
-                        ? WC_ARENA_ARRAY(&fc->ctx->arena, WcSemType *, e->call.arg_count)
-                        : nullptr;
-                for (usize i = 0; i < e->call.arg_count; i++) {
+                    gcount <= 16 ? inferred_stack : (WcSemType **)calloc(gcount, sizeof(WcSemType *));
+                if (inferred == nullptr) WC_PANIC("out of memory inferring generic args");
+                if (inferred == inferred_stack) {
+                    memset(inferred_stack, 0, gcount * sizeof(WcSemType *));
+                }
+                WcSemType *arg_types_stack[16];
+                WcSemType **arg_types = nullptr;
+                if (acount > 0) {
+                    arg_types = acount <= 16 ? arg_types_stack
+                                             : (WcSemType **)malloc(acount * sizeof(WcSemType *));
+                    if (arg_types == nullptr) WC_PANIC("out of memory checking generic call args");
+                }
+                for (usize i = 0; i < acount; i++) {
                     arg_types[i] = wc_ty_default_lit(tc, check_expr(fc, e->call.args[i], nullptr));
                     if (i < fn_ty->fn.param_count) {
-                        infer_type_args(fn_ty->fn.params[i], arg_types[i], inferred,
-                                        psym->generic_param_count);
+                        infer_type_args(fn_ty->fn.params[i], arg_types[i], inferred, gcount);
                     }
                 }
-                fn_ty = wc_ty_subst(tc, fn_ty, inferred, psym->generic_param_count);
-                usize midx = wc_sema_record_mono(fc->ctx, psym->def_id, inferred,
-                                                 psym->generic_param_count, fn_ty);
+                fn_ty = wc_ty_subst(tc, fn_ty, inferred, gcount);
+                usize midx = wc_sema_record_mono(fc->ctx, psym->def_id, inferred, gcount, fn_ty);
+                if (inferred != inferred_stack) free(inferred);
                 if (midx != SIZE_MAX) {
                     wc_map_put(&fc->ctx->expr_monos, (u64)(uintptr_t)e,
                                (void *)(uintptr_t)(midx + 1));
                 }
-                if (e->call.arg_count != fn_ty->fn.param_count) {
+                if (acount != fn_ty->fn.param_count) {
                     emit_err(fc, "W0207", e->span, "function `%.*s` expects %zu argument(s), found %zu",
-                             (int)psym->name.len, psym->name.data, fn_ty->fn.param_count,
-                             e->call.arg_count);
+                             (int)psym->name.len, psym->name.data, fn_ty->fn.param_count, acount);
                 }
-                for (usize i = 0; i < e->call.arg_count && i < fn_ty->fn.param_count; i++) {
+                for (usize i = 0; i < acount && i < fn_ty->fn.param_count; i++) {
                     if (!wc_ty_can_assign(fn_ty->fn.params[i], arg_types[i])) {
                         emit_err(fc, "W0206", e->call.args[i]->span,
                                  "mismatched argument type: expected `%s`, found `%s`",
@@ -692,6 +718,7 @@ static WcSemType *check_call(WcFnChecker *fc, const WcExpr *e) {
                                  wc_ty_to_arena_cstr(&fc->ctx->arena, arg_types[i]));
                     }
                 }
+                if (arg_types != nullptr && arg_types != arg_types_stack) free(arg_types);
                 return fn_ty->fn.ret_type;
             }
 
@@ -1305,13 +1332,29 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
             break;
         }
 
-        bool *inited = sty->strukt.field_count > 0
-                           ? WC_ARENA_ARRAY(&fc->ctx->arena, bool, sty->strukt.field_count)
-                           : nullptr;
+        const WcSymbol *owner_sym =
+            (sty->strukt.def_id != WC_DEF_NONE && sty->strukt.def_id < fc->ctx->def_count)
+                ? fc->ctx->defs[sty->strukt.def_id]
+                : nullptr;
+        bool is_foreign_struct =
+            (owner_sym != nullptr && !owner_sym->is_builtin && owner_sym->module_id != fc->mod->id);
+
+        usize fcount = sty->strukt.field_count;
+        bool inited_stack[32];
+        bool *inited = nullptr;
+        if (fcount > 0) {
+            if (fcount <= 32) {
+                memset(inited_stack, 0, fcount * sizeof(bool));
+                inited = inited_stack;
+            } else {
+                inited = (bool *)calloc(fcount, sizeof(bool));
+                if (inited == nullptr) WC_PANIC("out of memory checking struct literal");
+            }
+        }
         for (usize i = 0; i < e->struct_lit.field_count; i++) {
             const WcStructLitField *lf = &e->struct_lit.fields[i];
             isize fidx = -1;
-            for (usize j = 0; j < sty->strukt.field_count; j++) {
+            for (usize j = 0; j < fcount; j++) {
                 if (wc_str_eq(sty->strukt.fields[j].name, lf->name)) {
                     fidx = (isize)j;
                     break;
@@ -1322,6 +1365,11 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
                          wc_ty_to_arena_cstr(&fc->ctx->arena, sty), (int)lf->name.len,
                          lf->name.data);
                 continue;
+            }
+            if (is_foreign_struct && !sty->strukt.fields[fidx].is_pub) {
+                emit_err(fc, "W0210", lf->span, "field `%.*s` of struct `%s` is private",
+                         (int)lf->name.len, lf->name.data,
+                         wc_ty_to_arena_cstr(&fc->ctx->arena, sty));
             }
             inited[fidx] = true;
             WcSemType *ft = sty->strukt.fields[fidx].type;
@@ -1347,12 +1395,15 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
                          wc_ty_to_arena_cstr(&fc->ctx->arena, vt));
             }
         }
-        for (usize j = 0; j < sty->strukt.field_count; j++) {
+        for (usize j = 0; j < fcount; j++) {
             if (!inited[j]) {
                 emit_err(fc, "W0211", e->span, "missing field `%.*s` in initializer of `%s`",
                          (int)sty->strukt.fields[j].name.len, sty->strukt.fields[j].name.data,
                          wc_ty_to_arena_cstr(&fc->ctx->arena, sty));
             }
+        }
+        if (inited != nullptr && inited != inited_stack) {
+            free(inited);
         }
         result = sty;
         break;
@@ -1407,31 +1458,52 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
                      wc_ty_to_arena_cstr(&fc->ctx->arena, ct));
         }
 
+        if (e->if_expr.else_branch == nullptr) {
+            (void)check_block(fc, &e->if_expr.then_block, expected);
+            result = tc->t_void;
+            break;
+        }
+
         // Snapshot move states across branches so moving in one branch doesn't poison the other!
         usize saved_n = fc->local_count;
-        WcInitState *snap = saved_n > 0 ? WC_ARENA_ARRAY(&fc->ctx->arena, WcInitState, saved_n) : nullptr;
-        for (usize i = 0; i < saved_n; i++) snap[i] = fc->locals[i].init_state;
+        WcInitState snap_stack[64];
+        WcInitState after_then_stack[64];
+        WcInitState *snap = nullptr;
+        WcInitState *after_then = nullptr;
+        if (saved_n > 0) {
+            if (saved_n <= 64) {
+                snap = snap_stack;
+                after_then = after_then_stack;
+            } else {
+                snap = (WcInitState *)malloc(saved_n * sizeof(WcInitState));
+                after_then = (WcInitState *)malloc(saved_n * sizeof(WcInitState));
+                if (snap == nullptr || after_then == nullptr) {
+                    free(snap);
+                    free(after_then);
+                    WC_PANIC("out of memory snapshotting move state");
+                }
+            }
+            for (usize i = 0; i < saved_n; i++) snap[i] = fc->locals[i].init_state;
+        }
 
         WcSemType *then_ty = check_block(fc, &e->if_expr.then_block, expected);
 
-        if (e->if_expr.else_branch != nullptr) {
-            WcInitState *after_then =
-                saved_n > 0 ? WC_ARENA_ARRAY(&fc->ctx->arena, WcInitState, saved_n) : nullptr;
-            for (usize i = 0; i < saved_n; i++) {
-                after_then[i] = fc->locals[i].init_state;
-                fc->locals[i].init_state = snap[i];
-            }
-            WcSemType *else_ty = check_expr(fc, e->if_expr.else_branch, expected);
-            for (usize i = 0; i < saved_n; i++) {
-                if (after_then[i] == WC_LOCAL_MOVED || fc->locals[i].init_state == WC_LOCAL_MOVED) {
-                    fc->locals[i].init_state = WC_LOCAL_MOVED;
-                }
-            }
-            WcSemType *u = wc_ty_unify(tc, then_ty, else_ty);
-            result = u != nullptr ? u : tc->t_void;
-        } else {
-            result = tc->t_void;
+        for (usize i = 0; i < saved_n; i++) {
+            after_then[i] = fc->locals[i].init_state;
+            fc->locals[i].init_state = snap[i];
         }
+        WcSemType *else_ty = check_expr(fc, e->if_expr.else_branch, expected);
+        for (usize i = 0; i < saved_n; i++) {
+            if (after_then[i] == WC_LOCAL_MOVED || fc->locals[i].init_state == WC_LOCAL_MOVED) {
+                fc->locals[i].init_state = WC_LOCAL_MOVED;
+            }
+        }
+        if (snap != nullptr && snap != snap_stack) {
+            free(snap);
+            free(after_then);
+        }
+        WcSemType *u = wc_ty_unify(tc, then_ty, else_ty);
+        result = u != nullptr ? u : tc->t_void;
         break;
     }
 
@@ -1442,19 +1514,49 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
         fc->in_borrow_context = saved_borrow;
 
         bool has_wildcard = false;
-        bool covered_true = false, covered_false = false, covered_none = false;
+        bool covered_true = false, covered_false = false;
+        bool covered_none = false, covered_some = false;
         bool covered_ok = false, covered_err = false;
-        bool *covered_variants =
-            (scrut_ty->kind == WC_TY_ENUM && scrut_ty->enm.variant_count > 0)
-                ? WC_ARENA_ARRAY(&fc->ctx->arena, bool, scrut_ty->enm.variant_count)
-                : nullptr;
+        bool cov_stack[64];
+        bool *covered_variants = nullptr;
+        if (scrut_ty->kind == WC_TY_ENUM && scrut_ty->enm.variant_count > 0) {
+            usize vc = scrut_ty->enm.variant_count;
+            if (vc <= 64) {
+                memset(cov_stack, 0, vc * sizeof(bool));
+                covered_variants = cov_stack;
+            } else {
+                covered_variants = (bool *)calloc(vc, sizeof(bool));
+                if (covered_variants == nullptr) {
+                    WC_PANIC("out of memory checking enum match coverage");
+                }
+            }
+        }
 
         usize saved_n = fc->local_count;
-        WcInitState *snap = saved_n > 0 ? WC_ARENA_ARRAY(&fc->ctx->arena, WcInitState, saved_n) : nullptr;
-        WcInitState *merged = saved_n > 0 ? WC_ARENA_ARRAY(&fc->ctx->arena, WcInitState, saved_n) : nullptr;
-        for (usize i = 0; i < saved_n; i++) {
-            snap[i] = fc->locals[i].init_state;
-            merged[i] = snap[i];
+        WcInitState snap_stack[64];
+        WcInitState merged_stack[64];
+        WcInitState *snap = nullptr;
+        WcInitState *merged = nullptr;
+        if (saved_n > 0 && e->match_expr.arm_count > 0) {
+            if (saved_n <= 64) {
+                snap = snap_stack;
+                merged = merged_stack;
+            } else {
+                snap = (WcInitState *)malloc(saved_n * sizeof(WcInitState));
+                merged = (WcInitState *)malloc(saved_n * sizeof(WcInitState));
+                if (snap == nullptr || merged == nullptr) {
+                    if (covered_variants != nullptr && covered_variants != cov_stack) {
+                        free(covered_variants);
+                    }
+                    free(snap);
+                    free(merged);
+                    WC_PANIC("out of memory snapshotting match move state");
+                }
+            }
+            for (usize i = 0; i < saved_n; i++) {
+                snap[i] = fc->locals[i].init_state;
+                merged[i] = snap[i];
+            }
         }
 
         WcSemType *arm_ty = nullptr;
@@ -1463,7 +1565,7 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
             for (usize k = 0; k < saved_n; k++) fc->locals[k].init_state = snap[k];
 
             push_scope(fc);
-            check_pattern_bind(fc, arm->pat, scrut_ty);
+            check_pattern_bind(fc, arm->pat, scrut_ty, true);
             if (arm->guard != nullptr) {
                 WcSemType *gt = check_expr(fc, arm->guard, tc->t_bool);
                 if (gt->kind != WC_TY_ERROR && gt->kind != WC_TY_BOOL) {
@@ -1472,9 +1574,9 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
                              wc_ty_to_arena_cstr(&fc->ctx->arena, gt));
                 }
             } else {
-                mark_pat_coverage(fc, arm->pat, scrut_ty, &has_wildcard, covered_variants,
-                                  &covered_true, &covered_false, &covered_none, &covered_ok,
-                                  &covered_err);
+                mark_pat_coverage(arm->pat, scrut_ty, &has_wildcard, covered_variants,
+                                  &covered_true, &covered_false, &covered_none, &covered_some,
+                                  &covered_ok, &covered_err);
             }
             WcSemType *bt = check_expr(fc, arm->body, expected != nullptr ? expected : arm_ty);
             pop_scope(fc);
@@ -1497,7 +1599,13 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
                 }
             }
         }
-        for (usize k = 0; k < saved_n; k++) fc->locals[k].init_state = merged[k];
+        if (merged != nullptr) {
+            for (usize k = 0; k < saved_n; k++) fc->locals[k].init_state = merged[k];
+        }
+        if (snap != nullptr && snap != snap_stack) {
+            free(snap);
+            free(merged);
+        }
 
         // Exhaustiveness check!
         if (!has_wildcard && scrut_ty->kind != WC_TY_ERROR) {
@@ -1525,6 +1633,16 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
                              "non-exhaustive `match` on `bool`: missing `%s`",
                              !covered_true ? "true" : "false");
                 }
+            } else if (scrut_ty->kind == WC_TY_OPTION) {
+                bool some_cov = covered_some || (scrut_ty->option.inner != nullptr &&
+                                                 scrut_ty->option.inner->kind == WC_TY_BOOL &&
+                                                 covered_true && covered_false);
+                if (!covered_none || !some_cov) {
+                    emit_err(fc, "W0214", e->span,
+                             "non-exhaustive `match` on option `%s`: missing `%s`",
+                             wc_ty_to_arena_cstr(&fc->ctx->arena, scrut_ty),
+                             !covered_none ? "none" : "value binding or `_`");
+                }
             } else if (scrut_ty->kind == WC_TY_ERROR_UNION) {
                 if (!covered_ok || !covered_err) {
                     emit_err(fc, "W0214", e->span,
@@ -1538,6 +1656,9 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
             }
         }
 
+        if (covered_variants != nullptr && covered_variants != cov_stack) {
+            free(covered_variants);
+        }
         result = arm_ty != nullptr ? arm_ty : tc->t_void;
         break;
     }
@@ -1572,7 +1693,9 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
 
     case WC_EXPR_BREAK:
         if (fc->loop_depth == 0) {
-            emit_err(fc, "W0212", e->span, "`break` outside of a loop");
+            emit_err(fc, "W0212", e->span,
+                     fc->defer_depth > 0 ? "cannot `break` out of a `defer`/`errdefer` body"
+                                         : "`break` outside of a loop");
         }
         if (e->result_val.value != nullptr) {
             (void)check_expr(fc, e->result_val.value, nullptr);
@@ -1582,7 +1705,9 @@ static WcSemType *check_expr(WcFnChecker *fc, const WcExpr *e, WcSemType *expect
 
     case WC_EXPR_CONTINUE:
         if (fc->loop_depth == 0) {
-            emit_err(fc, "W0212", e->span, "`continue` outside of a loop");
+            emit_err(fc, "W0212", e->span,
+                     fc->defer_depth > 0 ? "cannot `continue` out of a `defer`/`errdefer` body"
+                                         : "`continue` outside of a loop");
         }
         result = tc->t_never;
         break;
@@ -1711,12 +1836,28 @@ static void check_stmt(WcFnChecker *fc, const WcStmt *s) {
         }
         // Defer runs at scope exit, so snapshot move state before checking defer body
         usize saved_n = fc->local_count;
-        WcInitState *snap = saved_n > 0 ? WC_ARENA_ARRAY(&fc->ctx->arena, WcInitState, saved_n) : nullptr;
-        for (usize i = 0; i < saved_n; i++) snap[i] = fc->locals[i].init_state;
+        WcInitState snap_stack[64];
+        WcInitState *snap = nullptr;
+        if (saved_n > 0) {
+            snap = saved_n <= 64 ? snap_stack
+                                 : (WcInitState *)malloc(saved_n * sizeof(WcInitState));
+            if (snap == nullptr) WC_PANIC("out of memory snapshotting defer move state");
+            for (usize i = 0; i < saved_n; i++) snap[i] = fc->locals[i].init_state;
+        }
 
+        // Prevent `break`/`continue` from escaping out of a `defer`/`errdefer` body
+        // while still allowing loops nested inside the defer body to break/continue locally.
+        u32 saved_loop_depth = fc->loop_depth;
+        fc->loop_depth = 0;
+        fc->defer_depth++;
         (void)check_expr(fc, s->defer_stmt.body, nullptr);
+        fc->defer_depth--;
+        fc->loop_depth = saved_loop_depth;
 
-        for (usize i = 0; i < saved_n; i++) fc->locals[i].init_state = snap[i];
+        if (snap != nullptr) {
+            for (usize i = 0; i < saved_n; i++) fc->locals[i].init_state = snap[i];
+            if (snap != snap_stack) free(snap);
+        }
         return;
     }
 
@@ -1755,7 +1896,7 @@ static void check_stmt(WcFnChecker *fc, const WcStmt *s) {
         }
 
         push_scope(fc);
-        check_pattern_bind(fc, s->for_stmt.pat, elem_ty);
+        check_pattern_bind(fc, s->for_stmt.pat, elem_ty, false);
         fc->loop_depth++;
         (void)check_block(fc, &s->for_stmt.body, nullptr);
         fc->loop_depth--;
@@ -1771,7 +1912,9 @@ static void check_stmt(WcFnChecker *fc, const WcStmt *s) {
 
     case WC_STMT_BREAK:
         if (fc->loop_depth == 0) {
-            emit_err(fc, "W0212", s->span, "`break` outside of a loop");
+            emit_err(fc, "W0212", s->span,
+                     fc->defer_depth > 0 ? "cannot `break` out of a `defer`/`errdefer` body"
+                                         : "`break` outside of a loop");
         }
         if (s->break_stmt.value != nullptr) {
             (void)check_expr(fc, s->break_stmt.value, nullptr);
@@ -1780,7 +1923,9 @@ static void check_stmt(WcFnChecker *fc, const WcStmt *s) {
 
     case WC_STMT_CONTINUE:
         if (fc->loop_depth == 0) {
-            emit_err(fc, "W0212", s->span, "`continue` outside of a loop");
+            emit_err(fc, "W0212", s->span,
+                     fc->defer_depth > 0 ? "cannot `continue` out of a `defer`/`errdefer` body"
+                                         : "`continue` outside of a loop");
         }
         return;
 
@@ -1866,10 +2011,11 @@ static bool block_always_returns(const WcBlock *b) {
 void wc_sema_check_fn_body(WcSemaCtx *ctx, WcSemModule *mod, const WcItem *fn_item,
                            WcSemType *fn_type, WcSemType *self_type, WcTypeParamScope tparams,
                            WcStr sym_name) {
+    bool valid_fn_ty = (fn_type != nullptr && fn_type->kind == WC_TY_FN);
     WcFnChecker fc = {
         .ctx = ctx,
         .mod = mod,
-        .ret_type = fn_type != nullptr ? fn_type->fn.ret_type : ctx->types.t_void,
+        .ret_type = valid_fn_ty ? fn_type->fn.ret_type : ctx->types.t_void,
         .self_type = self_type,
         .tparams = tparams,
         .sym_name = sym_name,
@@ -1878,8 +2024,8 @@ void wc_sema_check_fn_body(WcSemaCtx *ctx, WcSemModule *mod, const WcItem *fn_it
     push_scope(&fc);
     for (usize i = 0; i < fn_item->fn_decl.param_count; i++) {
         const WcParam *p = &fn_item->fn_decl.params[i];
-        WcSemType *pt =
-            (fn_type != nullptr && i < fn_type->fn.param_count) ? fn_type->fn.params[i] : ctx->types.t_error;
+        WcSemType *pt = (valid_fn_ty && i < fn_type->fn.param_count) ? fn_type->fn.params[i]
+                                                                     : ctx->types.t_error;
         bool pmut = p->is_mut || p->self_mut;
         add_local(&fc, p->name, pt, pmut, true, WC_LOCAL_INIT, p->span, (WcSpan){0, 0, 0});
     }

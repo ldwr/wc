@@ -68,6 +68,7 @@ struct WcSemModule {
     WcImportBinding *imports;
     usize import_count;
     usize import_cap;
+    WcMap import_map; // hash(local_name) -> (import idx + 1)
 };
 
 typedef struct WcMonoInstance {
@@ -86,6 +87,7 @@ typedef struct WcSemaCtx {
     WcSemModule **modules;
     usize module_count;
     usize module_cap;
+    WcMap module_map; // hash(name) -> (module idx + 1)
 
     WcSymbol **defs; // indexed by WcDefId (1-based; 0 is unused)
     usize def_count;
@@ -99,6 +101,7 @@ typedef struct WcSemaCtx {
     WcMonoInstance *monos;
     usize mono_count;
     usize mono_cap;
+    WcMap mono_map; // structural hash(def_id, args...) -> (mono idx + 1)
 
     // Side-tables keyed by AST pointer (u64) for Phase 3 WIR & Phase 4 queries:
     WcMap expr_types; // const WcExpr* -> WcSemType*

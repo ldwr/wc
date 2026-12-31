@@ -1,37 +1,23 @@
 #include "gen/c23.h"
 #include "core/fs.h"
+#include "core/map.h"
 
 typedef struct WcC23Emitter {
     const WcWirModule *mod;
     WcC23Options opts;
     WcBuf *out;
 
-    // Deduplicated composite type names emitted into the header section
+    // Deduplicated composite type names emitted into the header section (O(1) hash set)
     WcBuf decls;
-    char **emitted_types;
-    usize emitted_count;
-    usize emitted_cap;
+    WcMap emitted_types;
 } WcC23Emitter;
 
-static bool type_already_emitted(const WcC23Emitter *em, const char *name) {
-    for (usize i = 0; i < em->emitted_count; i++) {
-        if (strcmp(em->emitted_types[i], name) == 0) {
-            return true;
-        }
-    }
-    return false;
+static bool type_already_emitted(const WcC23Emitter *em, WcStr name) {
+    return wc_map_has(&em->emitted_types, wc_str_hash(name));
 }
 
-static void mark_type_emitted(WcC23Emitter *em, const char *name) {
-    if (em->emitted_count >= em->emitted_cap) {
-        usize nc = em->emitted_cap == 0 ? 32 : em->emitted_cap * 2;
-        em->emitted_types = (char **)realloc(em->emitted_types, nc * sizeof(char *));
-        em->emitted_cap = nc;
-    }
-    usize len = strlen(name);
-    char *copy = (char *)malloc(len + 1);
-    memcpy(copy, name, len + 1);
-    em->emitted_types[em->emitted_count++] = copy;
+static void mark_type_emitted(WcC23Emitter *em, WcStr name) {
+    wc_map_put(&em->emitted_types, wc_str_hash(name), (void *)(uintptr_t)1);
 }
 
 static void push_c_ident(WcBuf *b, WcStr s) {
@@ -280,8 +266,9 @@ static void ensure_type_decl(WcC23Emitter *em, const WcSemType *t) {
         WcBuf name;
         wc_buf_init(&name);
         emit_c_type(t, &name);
-        if (!type_already_emitted(em, wc_buf_cstr(&name))) {
-            mark_type_emitted(em, wc_buf_cstr(&name));
+        WcStr ns = wc_buf_as_str(&name);
+        if (!type_already_emitted(em, ns)) {
+            mark_type_emitted(em, ns);
             wc_buf_printf(&em->decls, "typedef struct %s { ", wc_buf_cstr(&name));
             emit_c_type(t->slice.elem, &em->decls);
             wc_buf_printf(&em->decls, " *ptr; size_t len; } %s;\n", wc_buf_cstr(&name));
@@ -294,8 +281,9 @@ static void ensure_type_decl(WcC23Emitter *em, const WcSemType *t) {
         WcBuf name;
         wc_buf_init(&name);
         emit_c_type(t, &name);
-        if (!type_already_emitted(em, wc_buf_cstr(&name))) {
-            mark_type_emitted(em, wc_buf_cstr(&name));
+        WcStr ns = wc_buf_as_str(&name);
+        if (!type_already_emitted(em, ns)) {
+            mark_type_emitted(em, ns);
             wc_buf_printf(&em->decls, "typedef struct %s { ", wc_buf_cstr(&name));
             emit_c_type(t->array.elem, &em->decls);
             wc_buf_printf(&em->decls, " data[%llu]; } %s;\n",
@@ -310,8 +298,9 @@ static void ensure_type_decl(WcC23Emitter *em, const WcSemType *t) {
         WcBuf name;
         wc_buf_init(&name);
         emit_c_type(t, &name);
-        if (!type_already_emitted(em, wc_buf_cstr(&name))) {
-            mark_type_emitted(em, wc_buf_cstr(&name));
+        WcStr ns = wc_buf_as_str(&name);
+        if (!type_already_emitted(em, ns)) {
+            mark_type_emitted(em, ns);
             wc_buf_printf(&em->decls, "typedef struct %s { bool is_some; ", wc_buf_cstr(&name));
             emit_c_type(t->option.inner, &em->decls);
             wc_buf_printf(&em->decls, " val; } %s;\n", wc_buf_cstr(&name));
@@ -326,8 +315,9 @@ static void ensure_type_decl(WcC23Emitter *em, const WcSemType *t) {
         WcBuf name;
         wc_buf_init(&name);
         emit_c_type(t, &name);
-        if (!type_already_emitted(em, wc_buf_cstr(&name))) {
-            mark_type_emitted(em, wc_buf_cstr(&name));
+        WcStr ns = wc_buf_as_str(&name);
+        if (!type_already_emitted(em, ns)) {
+            mark_type_emitted(em, ns);
             wc_buf_printf(&em->decls, "typedef struct %s { bool is_err; ", wc_buf_cstr(&name));
             if (t->error_union.ok_type->kind != WC_TY_VOID) {
                 emit_c_type(t->error_union.ok_type, &em->decls);
@@ -345,8 +335,9 @@ static void ensure_type_decl(WcC23Emitter *em, const WcSemType *t) {
         WcBuf name;
         wc_buf_init(&name);
         emit_c_type(t, &name);
-        if (!type_already_emitted(em, wc_buf_cstr(&name))) {
-            mark_type_emitted(em, wc_buf_cstr(&name));
+        WcStr ns = wc_buf_as_str(&name);
+        if (!type_already_emitted(em, ns)) {
+            mark_type_emitted(em, ns);
             for (usize i = 0; i < t->strukt.field_count; i++) {
                 ensure_type_decl(em, t->strukt.fields[i].type);
             }
@@ -370,8 +361,9 @@ static void ensure_type_decl(WcC23Emitter *em, const WcSemType *t) {
         WcBuf name;
         wc_buf_init(&name);
         emit_c_type(t, &name);
-        if (!type_already_emitted(em, wc_buf_cstr(&name))) {
-            mark_type_emitted(em, wc_buf_cstr(&name));
+        WcStr ns = wc_buf_as_str(&name);
+        if (!type_already_emitted(em, ns)) {
+            mark_type_emitted(em, ns);
             bool has_payload = false;
             for (usize v = 0; v < t->enm.variant_count; v++) {
                 for (usize k = 0; k < t->enm.variants[v].tuple_count; k++) {
@@ -519,10 +511,211 @@ static void emit_fmt_call(WcBuf *out, const char *fb_name, WcWirVal v, const WcS
     }
 }
 
+static bool is_unsigned_int_type(const WcSemType *t) {
+    if (t == nullptr) return false;
+    switch (t->kind) {
+    case WC_TY_U8:
+    case WC_TY_U16:
+    case WC_TY_U32:
+    case WC_TY_U64:
+    case WC_TY_USIZE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool slot_is_direct_agg(const WcWirFn *fn, WcWirLocalId slot) {
+    if (slot >= fn->local_count) return false;
+    const WcSemType *st = fn->locals[slot].type;
+    return st != nullptr && st->kind != WC_TY_REF && st->kind != WC_TY_PTR;
+}
+
+static void mark_val_use(u32 *unfolded_uses, usize val_count, WcWirVal v) {
+    if (v != WC_WIR_VAL_NONE && v < val_count) {
+        unfolded_uses[v]++;
+    }
+}
+
 static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
     WcBuf *out = em->out;
     const WcSourceFile *sf = wc_source_mgr_get(em->mod->sources, fn->file_id);
     u32 last_line = 0;
+
+    // Pre-scan for peephole local-slot & field-slot folding and live definitions/labels
+    usize vc = fn->val_count;
+    bool *is_defined = vc > 0 ? (bool *)calloc(vc, sizeof(bool)) : nullptr;
+    bool *is_pure_const = vc > 0 ? (bool *)calloc(vc, sizeof(bool)) : nullptr;
+    WcWirLocalId *slot_of = vc > 0 ? (WcWirLocalId *)malloc(vc * sizeof(WcWirLocalId)) : nullptr;
+    WcWirLocalId *field_slot_of =
+        vc > 0 ? (WcWirLocalId *)malloc(vc * sizeof(WcWirLocalId)) : nullptr;
+    WcStr *field_name_of = vc > 0 ? (WcStr *)calloc(vc, sizeof(WcStr)) : nullptr;
+    u32 *unfolded_uses = vc > 0 ? (u32 *)calloc(vc, sizeof(u32)) : nullptr;
+    bool *is_branch_target =
+        fn->block_count > 0 ? (bool *)calloc(fn->block_count, sizeof(bool)) : nullptr;
+
+    for (usize i = 0; i < vc; i++) {
+        slot_of[i] = UINT32_MAX;
+        field_slot_of[i] = UINT32_MAX;
+    }
+
+    // Pass 1a: collect SSA definitions, WIR_SLOT_ADDR mappings, pure consts, and branch targets
+    for (usize bi = 0; bi < fn->block_count; bi++) {
+        const WcWirBlock *bb = &fn->blocks[bi];
+        for (usize ii = 0; ii < bb->inst_count; ii++) {
+            const WcWirInst *inst = &bb->insts[ii];
+            if (inst->dst != WC_WIR_VAL_NONE && inst->dst < vc) {
+                is_defined[inst->dst] = true;
+                if (inst->op == WIR_SLOT_ADDR) {
+                    slot_of[inst->dst] = inst->slot;
+                } else if (inst->op == WIR_CONST_INT || inst->op == WIR_CONST_FLOAT ||
+                           inst->op == WIR_CONST_BOOL || inst->op == WIR_CONST_CHAR ||
+                           inst->op == WIR_CONST_STR || inst->op == WIR_CONST_NONE) {
+                    is_pure_const[inst->dst] = true;
+                }
+            }
+        }
+        if (bb->term.kind == WIR_TERM_BR && bb->term.target < fn->block_count) {
+            is_branch_target[bb->term.target] = true;
+        } else if (bb->term.kind == WIR_TERM_CONDBR) {
+            if (bb->term.condbr.then_bb < fn->block_count) {
+                is_branch_target[bb->term.condbr.then_bb] = true;
+            }
+            if (bb->term.condbr.else_bb < fn->block_count) {
+                is_branch_target[bb->term.condbr.else_bb] = true;
+            }
+        }
+    }
+
+    // Pass 1b: collect WIR_FIELD_ADDR of direct local slots (`&l0.field`)
+    for (usize bi = 0; bi < fn->block_count; bi++) {
+        const WcWirBlock *bb = &fn->blocks[bi];
+        for (usize ii = 0; ii < bb->inst_count; ii++) {
+            const WcWirInst *inst = &bb->insts[ii];
+            if (inst->op == WIR_FIELD_ADDR && inst->dst != WC_WIR_VAL_NONE && inst->dst < vc) {
+                WcWirVal b = inst->field.base;
+                if (b < vc && slot_of[b] != UINT32_MAX && slot_is_direct_agg(fn, slot_of[b])) {
+                    field_slot_of[inst->dst] = slot_of[b];
+                    field_name_of[inst->dst] = inst->field.field;
+                }
+            }
+        }
+    }
+
+    // Pass 2: count unfolded uses so dead `vN = &lM` and `vN = &lM.f` can be omitted cleanly
+    for (usize bi = 0; bi < fn->block_count; bi++) {
+        const WcWirBlock *bb = &fn->blocks[bi];
+        for (usize ii = 0; ii < bb->inst_count; ii++) {
+            const WcWirInst *inst = &bb->insts[ii];
+            switch (inst->op) {
+            case WIR_LOAD: {
+                WcWirVal p = inst->mem.ptr;
+                if (p < vc && slot_of[p] == UINT32_MAX && field_slot_of[p] == UINT32_MAX) {
+                    mark_val_use(unfolded_uses, vc, p);
+                }
+                break;
+            }
+            case WIR_STORE: {
+                WcWirVal p = inst->mem.ptr;
+                if (p < vc && slot_of[p] == UINT32_MAX && field_slot_of[p] == UINT32_MAX) {
+                    mark_val_use(unfolded_uses, vc, p);
+                }
+                mark_val_use(unfolded_uses, vc, inst->mem.val);
+                break;
+            }
+            case WIR_FIELD_ADDR: {
+                WcWirVal b = inst->field.base;
+                if (!(b < vc && slot_of[b] != UINT32_MAX && slot_is_direct_agg(fn, slot_of[b]))) {
+                    mark_val_use(unfolded_uses, vc, b);
+                }
+                break;
+            }
+            case WIR_FIELD_GET: {
+                WcWirVal b = inst->field.base;
+                if (!(b < vc && slot_of[b] != UINT32_MAX && slot_is_direct_agg(fn, slot_of[b]))) {
+                    mark_val_use(unfolded_uses, vc, b);
+                }
+                break;
+            }
+            case WIR_INDEX_ADDR: {
+                WcWirVal b = inst->idx.base;
+                const WcSemType *bt = b < vc ? fn->val_types[b] : nullptr;
+                bool folded = (b < vc && slot_of[b] != UINT32_MAX && bt != nullptr &&
+                               bt->kind == WC_TY_REF && bt->ref.inner->kind == WC_TY_ARRAY);
+                if (!folded) {
+                    mark_val_use(unfolded_uses, vc, b);
+                }
+                mark_val_use(unfolded_uses, vc, inst->idx.index);
+                break;
+            }
+            case WIR_INDEX_GET:
+                mark_val_use(unfolded_uses, vc, inst->idx.base);
+                mark_val_use(unfolded_uses, vc, inst->idx.index);
+                break;
+            case WIR_SLICE_LEN:
+            case WIR_ENUM_TAG:
+            case WIR_OPTION_SOME:
+            case WIR_OPTION_IS_SOME:
+            case WIR_OPTION_UNWRAP:
+            case WIR_EU_OK:
+            case WIR_EU_ERR:
+            case WIR_EU_IS_ERR:
+            case WIR_EU_UNWRAP_OK:
+            case WIR_EU_UNWRAP_ERR:
+                mark_val_use(unfolded_uses, vc, inst->single.val);
+                break;
+            case WIR_UNOP:
+                mark_val_use(unfolded_uses, vc, inst->unop.operand);
+                break;
+            case WIR_BINOP:
+                mark_val_use(unfolded_uses, vc, inst->binop.lhs);
+                mark_val_use(unfolded_uses, vc, inst->binop.rhs);
+                break;
+            case WIR_CAST:
+                mark_val_use(unfolded_uses, vc, inst->cast.src);
+                break;
+            case WIR_STRUCT_INIT:
+                for (usize k = 0; k < inst->struct_init.field_count; k++) {
+                    mark_val_use(unfolded_uses, vc, inst->struct_init.field_vals[k]);
+                }
+                break;
+            case WIR_ARRAY_INIT:
+                for (usize k = 0; k < inst->array_init.elem_count; k++) {
+                    mark_val_use(unfolded_uses, vc, inst->array_init.elems[k]);
+                }
+                break;
+            case WIR_ENUM_INIT:
+                for (usize k = 0; k < inst->enum_init.arg_count; k++) {
+                    mark_val_use(unfolded_uses, vc, inst->enum_init.args[k]);
+                }
+                break;
+            case WIR_ENUM_PAYLOAD:
+                mark_val_use(unfolded_uses, vc, inst->enum_acc.val);
+                break;
+            case WIR_INTERP_FMT:
+                for (usize k = 0; k < inst->interp.val_count; k++) {
+                    mark_val_use(unfolded_uses, vc, inst->interp.vals[k]);
+                }
+                break;
+            case WIR_CALL:
+            case WIR_CALL_INDIRECT:
+                if (inst->op == WIR_CALL_INDIRECT) {
+                    mark_val_use(unfolded_uses, vc, inst->call.callee_val);
+                }
+                for (usize k = 0; k < inst->call.arg_count; k++) {
+                    mark_val_use(unfolded_uses, vc, inst->call.args[k]);
+                }
+                break;
+            default:
+                break;
+            }
+        }
+        if (bb->term.kind == WIR_TERM_CONDBR) {
+            mark_val_use(unfolded_uses, vc, bb->term.condbr.cond);
+        } else if (bb->term.kind == WIR_TERM_RET) {
+            mark_val_use(unfolded_uses, vc, bb->term.ret.val);
+        }
+    }
 
     emit_fn_sig(fn, out);
     wc_buf_push_cstr(out, " {\n");
@@ -545,8 +738,13 @@ static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
         wc_buf_printf(out, " l%u = {0};\n", loc->id);
     }
 
-    // Pre-declare all non-void SSA values at function top so values survive across blocks!
-    for (usize v = 0; v < fn->val_count; v++) {
+    // Pre-declare live, non-folded non-void SSA values at function top
+    for (usize v = 0; v < vc; v++) {
+        if (!is_defined[v]) continue;
+        if ((slot_of[v] != UINT32_MAX || field_slot_of[v] != UINT32_MAX || is_pure_const[v]) &&
+            unfolded_uses[v] == 0) {
+            continue;
+        }
         const WcSemType *vt = fn->val_types[v];
         if (vt == nullptr || vt->kind == WC_TY_VOID || vt->kind == WC_TY_NEVER) continue;
         wc_buf_push_cstr(out, "    ");
@@ -556,7 +754,9 @@ static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
 
     for (usize bi = 0; bi < fn->block_count; bi++) {
         const WcWirBlock *bb = &fn->blocks[bi];
-        wc_buf_printf(out, "bb%u:;\n", bb->id);
+        if (is_branch_target[bi]) {
+            wc_buf_printf(out, "bb%u:;\n", bb->id);
+        }
 
         for (usize ii = 0; ii < bb->inst_count; ii++) {
             const WcWirInst *inst = &bb->insts[ii];
@@ -570,15 +770,21 @@ static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
                 break;
 
             case WIR_CONST_INT:
-                if (has_dst) {
+                if (has_dst && unfolded_uses[inst->dst] > 0) {
                     wc_buf_printf(out, "    v%u = (", inst->dst);
                     emit_c_type(inst->type, out);
-                    wc_buf_printf(out, ")%lldLL;\n", (long long)inst->int_val);
+                    if (is_unsigned_int_type(inst->type)) {
+                        wc_buf_printf(out, ")%lluULL;\n", (unsigned long long)(u64)inst->int_val);
+                    } else if (inst->int_val == INT64_MIN) {
+                        wc_buf_push_cstr(out, ")(-9223372036854775807LL - 1LL);\n");
+                    } else {
+                        wc_buf_printf(out, ")%lldLL;\n", (long long)inst->int_val);
+                    }
                 }
                 break;
 
             case WIR_CONST_FLOAT:
-                if (has_dst) {
+                if (has_dst && unfolded_uses[inst->dst] > 0) {
                     wc_buf_printf(out, "    v%u = (", inst->dst);
                     emit_c_type(inst->type, out);
                     wc_buf_printf(out, ")%.17g;\n", inst->float_val);
@@ -586,20 +792,20 @@ static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
                 break;
 
             case WIR_CONST_BOOL:
-                if (has_dst) {
+                if (has_dst && unfolded_uses[inst->dst] > 0) {
                     wc_buf_printf(out, "    v%u = %s;\n", inst->dst,
                                   inst->bool_val ? "true" : "false");
                 }
                 break;
 
             case WIR_CONST_CHAR:
-                if (has_dst) {
+                if (has_dst && unfolded_uses[inst->dst] > 0) {
                     wc_buf_printf(out, "    v%u = (w_char)%uU;\n", inst->dst, inst->char_val);
                 }
                 break;
 
             case WIR_CONST_STR:
-                if (has_dst) {
+                if (has_dst && unfolded_uses[inst->dst] > 0) {
                     wc_buf_printf(out, "    v%u = w_str_lit(", inst->dst);
                     push_c_str_escaped(out, inst->str_val);
                     wc_buf_printf(out, ", %zuU);\n", inst->str_val.len);
@@ -607,7 +813,7 @@ static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
                 break;
 
             case WIR_CONST_NONE:
-                if (has_dst) {
+                if (has_dst && unfolded_uses[inst->dst] > 0) {
                     wc_buf_printf(out, "    v%u = (", inst->dst);
                     emit_c_type(inst->type, out);
                     wc_buf_push_cstr(out, "){.is_some = false};\n");
@@ -615,57 +821,104 @@ static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
                 break;
 
             case WIR_SLOT_ADDR:
-                if (has_dst) {
+                if (has_dst && unfolded_uses[inst->dst] > 0) {
                     wc_buf_printf(out, "    v%u = &l%u;\n", inst->dst, inst->slot);
                 }
                 break;
 
             case WIR_LOAD:
                 if (has_dst) {
-                    wc_buf_printf(out, "    v%u = *v%u;\n", inst->dst, inst->mem.ptr);
+                    WcWirVal p = inst->mem.ptr;
+                    if (p < vc && slot_of[p] != UINT32_MAX) {
+                        wc_buf_printf(out, "    v%u = l%u;\n", inst->dst, slot_of[p]);
+                    } else if (p < vc && field_slot_of[p] != UINT32_MAX) {
+                        wc_buf_printf(out, "    v%u = l%u.%.*s;\n", inst->dst, field_slot_of[p],
+                                      (int)field_name_of[p].len, field_name_of[p].data);
+                    } else {
+                        wc_buf_printf(out, "    v%u = *v%u;\n", inst->dst, p);
+                    }
                 }
                 break;
 
-            case WIR_STORE:
-                wc_buf_printf(out, "    *v%u = v%u;\n", inst->mem.ptr, inst->mem.val);
+            case WIR_STORE: {
+                const WcSemType *vt =
+                    inst->mem.val < vc ? fn->val_types[inst->mem.val] : nullptr;
+                if (vt != nullptr && vt->kind != WC_TY_VOID && vt->kind != WC_TY_NEVER) {
+                    WcWirVal p = inst->mem.ptr;
+                    if (p < vc && slot_of[p] != UINT32_MAX) {
+                        wc_buf_printf(out, "    l%u = v%u;\n", slot_of[p], inst->mem.val);
+                    } else if (p < vc && field_slot_of[p] != UINT32_MAX) {
+                        wc_buf_printf(out, "    l%u.%.*s = v%u;\n", field_slot_of[p],
+                                      (int)field_name_of[p].len, field_name_of[p].data,
+                                      inst->mem.val);
+                    } else {
+                        wc_buf_printf(out, "    *v%u = v%u;\n", p, inst->mem.val);
+                    }
+                }
                 break;
+            }
 
             case WIR_FIELD_ADDR:
                 if (has_dst) {
-                    wc_buf_printf(out, "    v%u = &v%u->%.*s;\n", inst->dst, inst->field.base,
-                                  (int)inst->field.field.len, inst->field.field.data);
+                    if (field_slot_of[inst->dst] != UINT32_MAX) {
+                        if (unfolded_uses[inst->dst] > 0) {
+                            wc_buf_printf(out, "    v%u = &l%u.%.*s;\n", inst->dst,
+                                          field_slot_of[inst->dst], (int)inst->field.field.len,
+                                          inst->field.field.data);
+                        }
+                    } else {
+                        wc_buf_printf(out, "    v%u = &v%u->%.*s;\n", inst->dst, inst->field.base,
+                                      (int)inst->field.field.len, inst->field.field.data);
+                    }
                 }
                 break;
 
             case WIR_FIELD_GET:
                 if (has_dst) {
-                    const WcSemType *bt = fn->val_types[inst->field.base];
-                    const char *op = (bt != nullptr && (bt->kind == WC_TY_REF || bt->kind == WC_TY_PTR))
-                                         ? "->"
-                                         : ".";
-                    wc_buf_printf(out, "    v%u = v%u%s%.*s;\n", inst->dst, inst->field.base, op,
-                                  (int)inst->field.field.len, inst->field.field.data);
+                    WcWirVal b = inst->field.base;
+                    if (b < vc && slot_of[b] != UINT32_MAX && slot_is_direct_agg(fn, slot_of[b])) {
+                        wc_buf_printf(out, "    v%u = l%u.%.*s;\n", inst->dst, slot_of[b],
+                                      (int)inst->field.field.len, inst->field.field.data);
+                    } else {
+                        const WcSemType *bt = fn->val_types[b];
+                        const char *op =
+                            (bt != nullptr && (bt->kind == WC_TY_REF || bt->kind == WC_TY_PTR))
+                                ? "->"
+                                : ".";
+                        wc_buf_printf(out, "    v%u = v%u%s%.*s;\n", inst->dst, b, op,
+                                      (int)inst->field.field.len, inst->field.field.data);
+                    }
                 }
                 break;
 
             case WIR_INDEX_ADDR:
                 if (has_dst) {
-                    const WcSemType *bt = fn->val_types[inst->idx.base];
+                    WcWirVal b = inst->idx.base;
+                    const WcSemType *bt = fn->val_types[b];
                     if (bt != nullptr && bt->kind == WC_TY_PTR) {
-                        wc_buf_printf(out, "    v%u = &v%u[v%u];\n", inst->dst, inst->idx.base,
+                        wc_buf_printf(out, "    v%u = &v%u[v%u];\n", inst->dst, b,
                                       inst->idx.index);
                     } else if (bt != nullptr && bt->kind == WC_TY_SLICE) {
                         wc_buf_printf(out,
                                       "    v%u = &v%u.ptr[w_bounds_check((size_t)v%u, v%u.len)];\n",
-                                      inst->dst, inst->idx.base, inst->idx.index, inst->idx.base);
+                                      inst->dst, b, inst->idx.index, b);
                     } else if (bt != nullptr && bt->kind == WC_TY_REF &&
                                bt->ref.inner->kind == WC_TY_ARRAY) {
-                        wc_buf_printf(
-                            out, "    v%u = &v%u->data[w_bounds_check((size_t)v%u, %lluU)];\n",
-                            inst->dst, inst->idx.base, inst->idx.index,
-                            (unsigned long long)bt->ref.inner->array.len);
+                        if (b < vc && slot_of[b] != UINT32_MAX) {
+                            wc_buf_printf(
+                                out,
+                                "    v%u = &l%u.data[w_bounds_check((size_t)v%u, %lluU)];\n",
+                                inst->dst, slot_of[b], inst->idx.index,
+                                (unsigned long long)bt->ref.inner->array.len);
+                        } else {
+                            wc_buf_printf(
+                                out,
+                                "    v%u = &v%u->data[w_bounds_check((size_t)v%u, %lluU)];\n",
+                                inst->dst, b, inst->idx.index,
+                                (unsigned long long)bt->ref.inner->array.len);
+                        }
                     } else {
-                        wc_buf_printf(out, "    v%u = &v%u->ptr[v%u];\n", inst->dst, inst->idx.base,
+                        wc_buf_printf(out, "    v%u = &v%u->ptr[v%u];\n", inst->dst, b,
                                       inst->idx.index);
                     }
                 }
@@ -981,11 +1234,20 @@ static void emit_fn_body(WcC23Emitter *em, const WcWirFn *fn) {
     }
 
     wc_buf_push_cstr(out, "}\n\n");
+
+    free(is_defined);
+    free(is_pure_const);
+    free(slot_of);
+    free(field_slot_of);
+    free(field_name_of);
+    free(unfolded_uses);
+    free(is_branch_target);
 }
 
 void wc_c23_emit(const WcWirModule *mod, WcC23Options opts, WcBuf *out) {
     WcC23Emitter em = {.mod = mod, .opts = opts, .out = out};
     wc_buf_init(&em.decls);
+    wc_map_init(&em.emitted_types);
 
     // 1. Collect all composite type declarations needed by the module
     for (usize i = 0; i < mod->struct_count; i++) {
@@ -1080,10 +1342,7 @@ void wc_c23_emit(const WcWirModule *mod, WcC23Options opts, WcBuf *out) {
         wc_buf_push_cstr(out, "}\n");
     }
 
-    for (usize i = 0; i < em.emitted_count; i++) {
-        free(em.emitted_types[i]);
-    }
-    free(em.emitted_types);
+    wc_map_free(&em.emitted_types);
     wc_buf_free(&em.decls);
 }
 

@@ -560,6 +560,7 @@ static WcWirVal lower_place_addr(WcFnLowerer *lb, const WcExpr *e) {
         } else {
             base_ptr = lower_place_addr(lb, e->field.object);
         }
+        if (base_ptr == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcSemType *field_ty = wc_sema_get_expr_type(lb->sema, e);
         WcWirInst inst = {
             .op = WIR_FIELD_ADDR,
@@ -580,7 +581,9 @@ static WcWirVal lower_place_addr(WcFnLowerer *lb, const WcExpr *e) {
             base_val = lower_place_addr(lb, e->index.object);
             is_ptr = true;
         }
+        if (base_val == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcWirVal idx_val = lower_expr(lb, e->index.index, tc->t_usize);
+        if (idx_val == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcSemType *elem_ty = wc_sema_get_expr_type(lb->sema, e);
         WcWirInst inst = {
             .op = WIR_INDEX_ADDR,
@@ -593,6 +596,7 @@ static WcWirVal lower_place_addr(WcFnLowerer *lb, const WcExpr *e) {
 
     // Fallback: materialize rvalue into a temporary stack slot and return its address!
     WcWirVal rv = lower_expr(lb, e, nullptr);
+    if (rv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
     WcSemType *rv_ty = lb->fn->val_types[rv];
     WcWirLocalId tmp = add_slot(lb, WC_STR_LIT("_tmp"), rv_ty, false, false);
     WcWirVal addr = emit_slot_addr(lb, tmp, line);
@@ -605,19 +609,57 @@ static WcWirVal lower_match_cond(WcFnLowerer *lb, const WcPat *pat, WcWirVal scr
     WcTypeCtx *tc = &lb->sema->types;
     switch (pat->kind) {
     case WC_PAT_WILDCARD:
-    case WC_PAT_BINDING:
     case WC_PAT_ERROR: {
         WcWirInst t = {.op = WIR_CONST_BOOL, .type = tc->t_bool, .line = line, .bool_val = true};
         return emit_inst(lb, t, true);
     }
-    case WC_PAT_LITERAL: {
-        WcWirVal lv = lower_expr(lb, pat->literal.expr, scrut_ty);
-        if (pat->literal.expr->kind == WC_EXPR_NONE && scrut_ty->kind == WC_TY_OPTION) {
-            WcWirInst is_s = {.op = WIR_OPTION_IS_SOME, .type = tc->t_bool, .line = line, .single = {.val = scrut_val}};
-            WcWirVal s = emit_inst(lb, is_s, true);
-            WcWirInst neg = {.op = WIR_UNOP, .type = tc->t_bool, .line = line, .unop = {.op = WC_UNOP_NOT, .operand = s}};
-            return emit_inst(lb, neg, true);
+    case WC_PAT_BINDING: {
+        if (scrut_ty != nullptr && scrut_ty->kind == WC_TY_OPTION) {
+            WcWirInst is_s = {.op = WIR_OPTION_IS_SOME,
+                              .type = tc->t_bool,
+                              .line = line,
+                              .single = {.val = scrut_val}};
+            return emit_inst(lb, is_s, true);
         }
+        WcWirInst t = {.op = WIR_CONST_BOOL, .type = tc->t_bool, .line = line, .bool_val = true};
+        return emit_inst(lb, t, true);
+    }
+    case WC_PAT_LITERAL: {
+        if (scrut_ty != nullptr && scrut_ty->kind == WC_TY_OPTION) {
+            WcWirInst is_s = {.op = WIR_OPTION_IS_SOME,
+                              .type = tc->t_bool,
+                              .line = line,
+                              .single = {.val = scrut_val}};
+            WcWirVal s = emit_inst(lb, is_s, true);
+            if (pat->literal.expr->kind == WC_EXPR_NONE) {
+                WcWirInst neg = {.op = WIR_UNOP,
+                                 .type = tc->t_bool,
+                                 .line = line,
+                                 .unop = {.op = WC_UNOP_NOT, .operand = s}};
+                return emit_inst(lb, neg, true);
+            }
+            WcWirInst un = {.op = WIR_OPTION_UNWRAP,
+                            .type = scrut_ty->option.inner,
+                            .line = line,
+                            .single = {.val = scrut_val}};
+            WcWirVal uv = emit_inst(lb, un, true);
+            WcWirVal lv = lower_expr(lb, pat->literal.expr, scrut_ty->option.inner);
+            WcWirInst cmp = {
+                .op = WIR_BINOP,
+                .type = tc->t_bool,
+                .line = line,
+                .binop = {.op = WC_BINOP_EQ, .lhs = uv, .rhs = lv},
+            };
+            WcWirVal eq = emit_inst(lb, cmp, true);
+            WcWirInst both = {
+                .op = WIR_BINOP,
+                .type = tc->t_bool,
+                .line = line,
+                .binop = {.op = WC_BINOP_AND, .lhs = s, .rhs = eq},
+            };
+            return emit_inst(lb, both, true);
+        }
+        WcWirVal lv = lower_expr(lb, pat->literal.expr, scrut_ty);
         WcWirInst cmp = {
             .op = WIR_BINOP,
             .type = tc->t_bool,
@@ -668,6 +710,15 @@ static WcWirVal lower_match_cond(WcFnLowerer *lb, const WcPat *pat, WcWirVal scr
         return acc;
     }
     case WC_PAT_PATH: {
+        if (pat->path.path.segment_count == 1 && scrut_ty != nullptr &&
+            scrut_ty->kind == WC_TY_OPTION &&
+            wc_str_eq_cstr(pat->path.path.segments[0], "some")) {
+            WcWirInst is_s = {.op = WIR_OPTION_IS_SOME,
+                              .type = tc->t_bool,
+                              .line = line,
+                              .single = {.val = scrut_val}};
+            return emit_inst(lb, is_s, true);
+        }
         if (pat->path.path.segment_count == 1 && scrut_ty->kind == WC_TY_ERROR_UNION) {
             WcWirInst is_e = {.op = WIR_EU_IS_ERR, .type = tc->t_bool, .line = line, .single = {.val = scrut_val}};
             WcWirVal ev = emit_inst(lb, is_e, true);
@@ -707,14 +758,38 @@ static WcWirVal lower_match_cond(WcFnLowerer *lb, const WcPat *pat, WcWirVal scr
 }
 
 static void bind_match_pat(WcFnLowerer *lb, const WcPat *pat, WcWirVal scrut_val,
-                           WcSemType *scrut_ty, u32 line) {
+                           WcSemType *scrut_ty, u32 line, bool unwrap_option) {
     if (pat == nullptr) return;
     if (pat->kind == WC_PAT_BINDING) {
-        WcWirLocalId slot = bind_local(lb, pat->binding.name, scrut_ty, false, false);
+        WcSemType *bind_ty = scrut_ty;
+        WcWirVal bind_val = scrut_val;
+        if (unwrap_option && scrut_ty != nullptr && scrut_ty->kind == WC_TY_OPTION) {
+            bind_ty = scrut_ty->option.inner;
+            WcWirInst un = {
+                .op = WIR_OPTION_UNWRAP,
+                .type = bind_ty,
+                .line = line,
+                .single = {.val = scrut_val},
+            };
+            bind_val = emit_inst(lb, un, true);
+        }
+        WcWirLocalId slot = bind_local(lb, pat->binding.name, bind_ty, false, false);
         WcWirVal addr = emit_slot_addr(lb, slot, line);
-        emit_store(lb, addr, scrut_val, line);
+        emit_store(lb, addr, bind_val, line);
     } else if (pat->kind == WC_PAT_PATH && pat->path.arg_count > 0) {
-        if (pat->path.path.segment_count == 1 && scrut_ty->kind == WC_TY_ERROR_UNION) {
+        if (pat->path.path.segment_count == 1 && scrut_ty != nullptr &&
+            scrut_ty->kind == WC_TY_OPTION &&
+            wc_str_eq_cstr(pat->path.path.segments[0], "some")) {
+            WcSemType *pt = scrut_ty->option.inner;
+            WcWirInst un = {
+                .op = WIR_OPTION_UNWRAP,
+                .type = pt,
+                .line = line,
+                .single = {.val = scrut_val},
+            };
+            WcWirVal v = emit_inst(lb, un, true);
+            bind_match_pat(lb, pat->path.args[0], v, pt, line, false);
+        } else if (pat->path.path.segment_count == 1 && scrut_ty->kind == WC_TY_ERROR_UNION) {
             bool is_err = wc_str_eq_cstr(pat->path.path.segments[0], "err");
             WcSemType *pt = is_err ? scrut_ty->error_union.err_type : scrut_ty->error_union.ok_type;
             WcWirInst un = {
@@ -724,7 +799,7 @@ static void bind_match_pat(WcFnLowerer *lb, const WcPat *pat, WcWirVal scrut_val
                 .single = {.val = scrut_val},
             };
             WcWirVal v = emit_inst(lb, un, true);
-            bind_match_pat(lb, pat->path.args[0], v, pt, line);
+            bind_match_pat(lb, pat->path.args[0], v, pt, line, false);
         } else if (scrut_ty->kind == WC_TY_ENUM) {
             WcStr vname = pat->path.path.segments[pat->path.path.segment_count - 1];
             u32 vidx = 0;
@@ -743,7 +818,7 @@ static void bind_match_pat(WcFnLowerer *lb, const WcPat *pat, WcWirVal scrut_val
                     .enum_acc = {.val = scrut_val, .variant_idx = vidx, .field_idx = (u32)k},
                 };
                 WcWirVal pv = emit_inst(lb, pl, true);
-                bind_match_pat(lb, pat->path.args[k], pv, sv->tuple_types[k], line);
+                bind_match_pat(lb, pat->path.args[k], pv, sv->tuple_types[k], line, false);
             }
         }
     }
@@ -1046,6 +1121,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
                              : nullptr;
         for (usize i = 0; i < e->interp.expr_count; i++) {
             vals[i] = lower_expr(lb, e->interp.exprs[i], nullptr);
+            if (vals[i] == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         }
         WcWirInst inst = {
             .op = WIR_INTERP_FMT,
@@ -1101,6 +1177,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             inner = lower_expr(lb, e->result_val.value,
                                eu_ty->kind == WC_TY_ERROR_UNION ? eu_ty->error_union.ok_type
                                                                 : nullptr);
+            if (inner == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         } else {
             inner = emit_inst(lb, (WcWirInst){.op = WIR_CONST_VOID, .type = tc->t_void, .line = line},
                               true);
@@ -1119,6 +1196,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
         WcWirVal inner = lower_expr(lb, e->result_val.value,
                                     eu_ty->kind == WC_TY_ERROR_UNION ? eu_ty->error_union.err_type
                                                                      : nullptr);
+        if (inner == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         val = emit_inst(
             lb,
             (WcWirInst){.op = WIR_EU_ERR, .type = eu_ty, .line = line, .single = {.val = inner}},
@@ -1167,10 +1245,12 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
         }
         if (e->unary.op == WC_UNOP_DEREF) {
             WcWirVal ptr = lower_expr(lb, e->unary.operand, nullptr);
+            if (ptr == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
             val = emit_load(lb, ptr, concrete_ty, line);
             break;
         }
         WcWirVal opv = lower_expr(lb, e->unary.operand, concrete_ty);
+        if (opv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         val = emit_inst(lb,
                         (WcWirInst){
                             .op = WIR_UNOP,
@@ -1188,9 +1268,11 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
         // Plain & compound assignments
         if (op >= WC_BINOP_ASSIGN && op <= WC_BINOP_SHR_ASSIGN) {
             WcWirVal addr = lower_place_addr(lb, e->binary.lhs);
+            if (addr == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
             WcSemType *lhs_ty = wc_sema_get_expr_type(lb->sema, e->binary.lhs);
             if (lhs_ty == nullptr) lhs_ty = tc->t_i64;
             WcWirVal rhs = lower_expr(lb, e->binary.rhs, lhs_ty);
+            if (rhs == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
             if (op == WC_BINOP_ASSIGN) {
                 emit_store(lb, addr, rhs, line);
             } else {
@@ -1229,6 +1311,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             WcWirLocalId res_slot = add_slot(lb, WC_STR_LIT("_sc"), tc->t_bool, false, false);
             WcWirVal res_addr = emit_slot_addr(lb, res_slot, line);
             WcWirVal lv = lower_expr(lb, e->binary.lhs, tc->t_bool);
+            if (lv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
             emit_store(lb, res_addr, lv, line);
 
             WcWirBlockId rhs_bb = new_block(lb, "sc_rhs");
@@ -1241,8 +1324,10 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
             lb->cur_bb = rhs_bb;
             WcWirVal rv = lower_expr(lb, e->binary.rhs, tc->t_bool);
-            emit_store(lb, emit_slot_addr(lb, res_slot, line), rv, line);
-            emit_br(lb, done_bb, line);
+            if (rv != WC_WIR_VAL_NONE && !block_is_terminated(lb, lb->cur_bb)) {
+                emit_store(lb, emit_slot_addr(lb, res_slot, line), rv, line);
+                emit_br(lb, done_bb, line);
+            }
 
             lb->cur_bb = done_bb;
             val = emit_load(lb, emit_slot_addr(lb, res_slot, line), tc->t_bool, line);
@@ -1251,7 +1336,9 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
         WcSemType *op_exp = (op >= WC_BINOP_EQ && op <= WC_BINOP_GTE) ? nullptr : concrete_ty;
         WcWirVal lv = lower_expr(lb, e->binary.lhs, op_exp);
+        if (lv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcWirVal rv = lower_expr(lb, e->binary.rhs, lb->fn->val_types[lv]);
+        if (rv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         val = emit_inst(lb,
                         (WcWirInst){
                             .op = WIR_BINOP,
@@ -1275,6 +1362,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             (base->kind == WC_TY_STR || base->kind == WC_TY_SLICE || base->kind == WC_TY_ARRAY) &&
             wc_str_eq_cstr(e->field.field, "len")) {
             WcWirVal ov = lower_expr(lb, e->field.object, nullptr);
+            if (ov == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
             val = emit_inst(lb,
                             (WcWirInst){
                                 .op = WIR_SLICE_LEN,
@@ -1286,6 +1374,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             break;
         }
         WcWirVal ov = lower_expr(lb, e->field.object, nullptr);
+        if (ov == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         val = emit_inst(lb,
                         (WcWirInst){
                             .op = WIR_FIELD_GET,
@@ -1299,7 +1388,9 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
     case WC_EXPR_INDEX: {
         WcWirVal ov = lower_expr(lb, e->index.object, nullptr);
+        if (ov == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcWirVal iv = lower_expr(lb, e->index.index, tc->t_usize);
+        if (iv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         val = emit_inst(lb,
                         (WcWirInst){
                             .op = WIR_INDEX_GET,
@@ -1313,6 +1404,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
     case WC_EXPR_TRY: {
         WcWirVal eu_val = lower_expr(lb, e->try_expr.operand, nullptr);
+        if (eu_val == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcSemType *eu_ty = lb->fn->val_types[eu_val];
         WcSemType *ok_ty = eu_ty->kind == WC_TY_ERROR_UNION ? eu_ty->error_union.ok_type : concrete_ty;
         WcSemType *err_ty = eu_ty->kind == WC_TY_ERROR_UNION ? eu_ty->error_union.err_type : tc->t_std_error;
@@ -1358,6 +1450,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
     case WC_EXPR_CAST: {
         WcWirVal sv = lower_expr(lb, e->cast.expr, nullptr);
+        if (sv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         val = emit_inst(lb,
                         (WcWirInst){
                             .op = WIR_CAST,
@@ -1371,6 +1464,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
     case WC_EXPR_CATCH: {
         WcWirVal eu_val = lower_expr(lb, e->catch_expr.lhs, nullptr);
+        if (eu_val == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcSemType *eu_ty = lb->fn->val_types[eu_val];
         WcSemType *ok_ty = eu_ty->kind == WC_TY_ERROR_UNION ? eu_ty->error_union.ok_type : concrete_ty;
         WcSemType *err_ty = eu_ty->kind == WC_TY_ERROR_UNION ? eu_ty->error_union.err_type : tc->t_std_error;
@@ -1410,7 +1504,8 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             emit_store(lb, emit_slot_addr(lb, eslot, line), ev, line);
         }
         WcWirVal fb = lower_expr(lb, e->catch_expr.fallback, ok_ty);
-        if (ok_ty->kind != WC_TY_VOID && !block_is_terminated(lb, lb->cur_bb)) {
+        if (ok_ty->kind != WC_TY_VOID && fb != WC_WIR_VAL_NONE &&
+            !block_is_terminated(lb, lb->cur_bb)) {
             emit_store(lb, emit_slot_addr(lb, res_slot, line), fb, line);
         }
         pop_scope(lb, true);
@@ -1443,6 +1538,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             }
             if (e->struct_lit.fields[i].value != nullptr) {
                 fvals[i] = lower_expr(lb, e->struct_lit.fields[i].value, ft);
+                if (fvals[i] == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
             } else {
                 const WcLowerLocal *loc = find_local(lb, fnames[i]);
                 fvals[i] = emit_load(lb, emit_slot_addr(lb, loc->slot, line), loc->type, line);
@@ -1464,6 +1560,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
         WcSemType *elem_ty = concrete_ty->kind == WC_TY_ARRAY ? concrete_ty->array.elem : nullptr;
         for (usize i = 0; i < ec; i++) {
             elems[i] = lower_expr(lb, e->array_lit.elems[i], elem_ty);
+            if (elems[i] == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         }
         WcWirInst ai = {
             .op = WIR_ARRAY_INIT,
@@ -1491,14 +1588,17 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             produces_val ? add_slot(lb, WC_STR_LIT("_if"), concrete_ty, false, false) : 0;
 
         WcWirVal cond = lower_expr(lb, e->if_expr.cond, tc->t_bool);
+        if (cond == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcWirBlockId then_bb = new_block(lb, "if_then");
-        WcWirBlockId else_bb = new_block(lb, "if_else");
+        WcWirBlockId else_bb =
+            e->if_expr.else_branch != nullptr ? new_block(lb, "if_else") : WC_WIR_BLOCK_NONE;
         WcWirBlockId merge_bb = new_block(lb, "if_end");
-        emit_condbr(lb, cond, then_bb, e->if_expr.else_branch != nullptr ? else_bb : merge_bb, line);
+        emit_condbr(lb, cond, then_bb,
+                    e->if_expr.else_branch != nullptr ? else_bb : merge_bb, line);
 
         lb->cur_bb = then_bb;
         WcWirVal tv = lower_block(lb, &e->if_expr.then_block, produces_val ? concrete_ty : nullptr);
-        if (produces_val && !block_is_terminated(lb, lb->cur_bb)) {
+        if (produces_val && tv != WC_WIR_VAL_NONE && !block_is_terminated(lb, lb->cur_bb)) {
             emit_store(lb, emit_slot_addr(lb, res_slot, line), tv, line);
         }
         emit_br(lb, merge_bb, line);
@@ -1507,13 +1607,9 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             lb->cur_bb = else_bb;
             WcWirVal ev =
                 lower_expr(lb, e->if_expr.else_branch, produces_val ? concrete_ty : nullptr);
-            if (produces_val && !block_is_terminated(lb, lb->cur_bb)) {
+            if (produces_val && ev != WC_WIR_VAL_NONE && !block_is_terminated(lb, lb->cur_bb)) {
                 emit_store(lb, emit_slot_addr(lb, res_slot, line), ev, line);
             }
-            emit_br(lb, merge_bb, line);
-        } else {
-            // Avoid dangling unused else_bb
-            lb->cur_bb = else_bb;
             emit_br(lb, merge_bb, line);
         }
 
@@ -1529,6 +1625,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
     case WC_EXPR_MATCH: {
         WcWirVal scrut_val = lower_expr(lb, e->match_expr.scrutinee, nullptr);
+        if (scrut_val == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
         WcSemType *scrut_ty = lb->fn->val_types[scrut_val];
         bool produces_val = (concrete_ty->kind != WC_TY_VOID && concrete_ty->kind != WC_TY_NEVER);
         WcWirLocalId res_slot =
@@ -1545,16 +1642,20 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
 
             lb->cur_bb = body_bb;
             push_scope(lb);
-            bind_match_pat(lb, arm->pat, scrut_val, scrut_ty, line);
+            bind_match_pat(lb, arm->pat, scrut_val, scrut_ty, line, true);
             if (arm->guard != nullptr) {
                 WcWirVal gv = lower_expr(lb, arm->guard, tc->t_bool);
-                WcWirBlockId guarded_bb = new_block(lb, "match_guard_ok");
-                emit_condbr(lb, gv, guarded_bb, next_bb, line);
-                lb->cur_bb = guarded_bb;
+                if (gv != WC_WIR_VAL_NONE && !block_is_terminated(lb, lb->cur_bb)) {
+                    WcWirBlockId guarded_bb = new_block(lb, "match_guard_ok");
+                    emit_condbr(lb, gv, guarded_bb, next_bb, line);
+                    lb->cur_bb = guarded_bb;
+                }
             }
-            WcWirVal av = lower_expr(lb, arm->body, produces_val ? concrete_ty : nullptr);
-            if (produces_val && !block_is_terminated(lb, lb->cur_bb)) {
-                emit_store(lb, emit_slot_addr(lb, res_slot, line), av, line);
+            if (!block_is_terminated(lb, lb->cur_bb)) {
+                WcWirVal av = lower_expr(lb, arm->body, produces_val ? concrete_ty : nullptr);
+                if (produces_val && av != WC_WIR_VAL_NONE && !block_is_terminated(lb, lb->cur_bb)) {
+                    emit_store(lb, emit_slot_addr(lb, res_slot, line), av, line);
+                }
             }
             pop_scope(lb, true);
             emit_br(lb, merge_bb, line);
@@ -1579,13 +1680,12 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
         WcWirVal rv = WC_WIR_VAL_NONE;
         if (e->result_val.value != nullptr) {
             rv = lower_expr(lb, e->result_val.value, lb->fn->ret_type);
+            if (rv == WC_WIR_VAL_NONE) return WC_WIR_VAL_NONE;
             rv = lower_coerce(lb, rv, lb->fn->ret_type, line);
         }
         run_defers(lb, 0, is_err_ret);
         emit_ret(lb, rv, line);
-        val = emit_inst(lb, (WcWirInst){.op = WIR_CONST_VOID, .type = tc->t_never, .line = line},
-                        true);
-        break;
+        return WC_WIR_VAL_NONE;
     }
 
     case WC_EXPR_BREAK: {
@@ -1594,9 +1694,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             run_defers(lb, lt.scope_depth, false);
             emit_br(lb, lt.break_bb, line);
         }
-        val = emit_inst(lb, (WcWirInst){.op = WIR_CONST_VOID, .type = tc->t_never, .line = line},
-                        true);
-        break;
+        return WC_WIR_VAL_NONE;
     }
 
     case WC_EXPR_CONTINUE: {
@@ -1605,9 +1703,7 @@ static WcWirVal lower_expr(WcFnLowerer *lb, const WcExpr *e, WcSemType *expected
             run_defers(lb, lt.scope_depth, false);
             emit_br(lb, lt.cont_bb, line);
         }
-        val = emit_inst(lb, (WcWirInst){.op = WIR_CONST_VOID, .type = tc->t_never, .line = line},
-                        true);
-        break;
+        return WC_WIR_VAL_NONE;
     }
     }
 
@@ -1636,7 +1732,9 @@ static void lower_stmt(WcFnLowerer *lb, const WcStmt *s) {
         WcWirLocalId slot = bind_local(lb, s->var_decl.name, ty, false, false);
         if (s->var_decl.init != nullptr) {
             WcWirVal iv = lower_expr(lb, s->var_decl.init, ty);
-            emit_store(lb, emit_slot_addr(lb, slot, line), iv, line);
+            if (iv != WC_WIR_VAL_NONE && !block_is_terminated(lb, lb->cur_bb)) {
+                emit_store(lb, emit_slot_addr(lb, slot, line), iv, line);
+            }
         }
         return;
     }
@@ -1649,7 +1747,9 @@ static void lower_stmt(WcFnLowerer *lb, const WcStmt *s) {
                 : wc_ty_default_lit(tc, wc_sema_get_expr_type(lb->sema, s->const_decl.init));
         WcWirLocalId slot = bind_local(lb, s->const_decl.name, ty, false, false);
         WcWirVal iv = lower_expr(lb, s->const_decl.init, ty);
-        emit_store(lb, emit_slot_addr(lb, slot, line), iv, line);
+        if (iv != WC_WIR_VAL_NONE && !block_is_terminated(lb, lb->cur_bb)) {
+            emit_store(lb, emit_slot_addr(lb, slot, line), iv, line);
+        }
         return;
     }
 
@@ -1658,6 +1758,7 @@ static void lower_stmt(WcFnLowerer *lb, const WcStmt *s) {
         WcWirVal rv = WC_WIR_VAL_NONE;
         if (s->ret.value != nullptr) {
             rv = lower_expr(lb, s->ret.value, lb->fn->ret_type);
+            if (rv == WC_WIR_VAL_NONE) return;
             rv = lower_coerce(lb, rv, lb->fn->ret_type, line);
         }
         run_defers(lb, 0, is_err_ret);
@@ -1752,7 +1853,7 @@ static void lower_stmt(WcFnLowerer *lb, const WcStmt *s) {
 
             lb->cur_bb = body_bb;
             push_scope(lb);
-            bind_match_pat(lb, s->for_stmt.pat, cur_v, idx_ty, line);
+            bind_match_pat(lb, s->for_stmt.pat, cur_v, idx_ty, line, false);
             lb->loops[lb->loop_count++] = (WcLoopTarget){
                 .break_bb = exit_bb, .cont_bb = step_bb, .scope_depth = lb->scope_depth};
             (void)lower_block(lb, &s->for_stmt.body, nullptr);
@@ -1819,7 +1920,7 @@ static void lower_stmt(WcFnLowerer *lb, const WcStmt *s) {
             lb->cur_bb = body_bb;
             push_scope(lb);
             WcWirVal ev = emit_load(lb, emit_slot_addr(lb, el_slot, line), elem_ty, line);
-            bind_match_pat(lb, s->for_stmt.pat, ev, elem_ty, line);
+            bind_match_pat(lb, s->for_stmt.pat, ev, elem_ty, line, false);
             lb->loops[lb->loop_count++] = (WcLoopTarget){
                 .break_bb = exit_bb, .cont_bb = cond_bb, .scope_depth = lb->scope_depth};
             (void)lower_block(lb, &s->for_stmt.body, nullptr);
@@ -1866,7 +1967,7 @@ static void lower_stmt(WcFnLowerer *lb, const WcStmt *s) {
             lb,
             (WcWirInst){.op = WIR_INDEX_GET, .type = elem_ty, .line = line, .idx = {.base = it_val, .index = idx_v}},
             true);
-        bind_match_pat(lb, s->for_stmt.pat, ev, elem_ty, line);
+        bind_match_pat(lb, s->for_stmt.pat, ev, elem_ty, line, false);
         lb->loops[lb->loop_count++] =
             (WcLoopTarget){.break_bb = exit_bb, .cont_bb = step_bb, .scope_depth = lb->scope_depth};
         (void)lower_block(lb, &s->for_stmt.body, nullptr);
@@ -1920,6 +2021,9 @@ static WcWirVal lower_block(WcFnLowerer *lb, const WcBlock *b, WcSemType *expect
     push_scope(lb);
     WcWirVal last = WC_WIR_VAL_NONE;
     for (usize i = 0; i < b->stmt_count; i++) {
+        if (block_is_terminated(lb, lb->cur_bb)) {
+            break;
+        }
         bool is_last = (i + 1 == b->stmt_count);
         if (is_last && b->stmts[i]->kind == WC_STMT_EXPR && expected != nullptr &&
             expected->kind != WC_TY_VOID) {
@@ -1929,6 +2033,9 @@ static WcWirVal lower_block(WcFnLowerer *lb, const WcBlock *b, WcSemType *expect
         }
     }
     pop_scope(lb, true);
+    if (block_is_terminated(lb, lb->cur_bb)) {
+        return WC_WIR_VAL_NONE;
+    }
     if (last == WC_WIR_VAL_NONE) {
         u32 line = line_of(lb, b->span);
         last = emit_inst(lb, (WcWirInst){.op = WIR_CONST_VOID, .type = tc->t_void, .line = line},
@@ -2166,6 +2273,7 @@ WcWirModule *wc_wir_lower(WcSemaCtx *sema, WcSemModule *root_mod) {
         }
     }
 
+    wc_wir_optimize(wmod);
     return wmod;
 }
 

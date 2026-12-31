@@ -683,6 +683,24 @@ static void test_sema_ownership_and_safety_negatives(void) {
         wc_arena_free(&arena);
         wc_source_mgr_free(&mgr);
     }
+
+    // 17. Duplicate top-level declaration & duplicate struct field -> W0218
+    TEST_CHECK(check_snippet_expect_code(
+        "fn dup() {}\nfn dup() {}\n",
+        "W0218", false, nullptr));
+    TEST_CHECK(check_snippet_expect_code(
+        "struct Bad { a: i64, a: f64 }\n",
+        "W0218", false, nullptr));
+
+    // 18. `break` escaping `defer` inside a loop -> W0212
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f() { loop { defer { break } } }\n",
+        "W0212", false, nullptr));
+
+    // 19. Non-exhaustive `match` on `?i64` option -> W0214
+    TEST_CHECK(check_snippet_expect_code(
+        "fn f(o: ?i64) -> i64 { return match o { none => 0 } }\n",
+        "W0214", false, nullptr));
 }
 
 // --- Phase 3 End-to-End Native Compilation & Execution Tests ---
@@ -902,6 +920,25 @@ static void test_e2e_native_execution(void) {
         "    return ok\n"
         "}\n",
         "mono_generics_fmt", 0, "i=1999 bi=20 bf=2.5"));
+
+    // 6. Option `?T` match unwrapping + WIR constant folding & dead-branch pruning
+    TEST_CHECK(compile_and_run_w(
+        "import std::io\n"
+        "fn unwrapOr(opt: ?i64, fallback: i64) -> i64 {\n"
+        "    return match opt {\n"
+        "        none => fallback,\n"
+        "        v => v + (2 * 5),\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> ! {\n"
+        "    var a: ?i64 = 32\n"
+        "    var b: ?i64 = none\n"
+        "    var r1 = unwrapOr(a, 0)\n"
+        "    var r2 = unwrapOr(b, 7)\n"
+        "    io::print(\"r1={r1} r2={r2}\")\n"
+        "    return ok\n"
+        "}\n",
+        "option_match_opt", 0, "r1=42 r2=7"));
 }
 
 // --- Phase 4 Incremental Semantic DB, Impact & AI Query Tests ---
@@ -1108,6 +1145,21 @@ static void test_query_symbol_slice_inspect_and_serve(void) {
     TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"interface_changed\"") != nullptr);
     TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"mem_test::bar\"") != nullptr);
     TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"W0207\"") != nullptr);
+
+    // Standard LSP textDocument/definition & markdown hover (col 25 = `foo` in `return foo(5)`)
+    TEST_CHECK(wc_serve_handle_request(
+        srv,
+        WC_STR_LIT("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/definition\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"mem_test.w\"},\"position\":{\"line\":1,\"character\":25}}}"),
+        &resp));
+    TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"uri\":\"file:///mem_test.w\"") != nullptr);
+
+    TEST_CHECK(wc_serve_handle_request(
+        srv,
+        WC_STR_LIT("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"mem_test.w\"},\"position\":{\"line\":1,\"character\":25}}}"),
+        &resp));
+    TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"kind\":\"markdown\"") != nullptr);
 
     // Clean shutdown + exit
     TEST_CHECK(wc_serve_handle_request(

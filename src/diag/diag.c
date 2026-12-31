@@ -34,21 +34,30 @@ u32 wc_source_mgr_add(WcSourceMgr *mgr, WcStr path, WcStr content) {
     WcStr path_copy = wc_arena_str_copy(&mgr->arena, path);
     WcStr content_copy = wc_arena_str_copy(&mgr->arena, content);
 
-    // Count lines
+    // Count lines using SIMD-accelerated memchr
     u32 line_count = 1;
-    for (usize i = 0; i < content_copy.len; i++) {
-        if (content_copy.data[i] == '\n') {
-            line_count++;
+    const char *scan = content_copy.data;
+    const char *scan_end = scan + content_copy.len;
+    while (scan < scan_end) {
+        const char *nl = (const char *)memchr(scan, '\n', (usize)(scan_end - scan));
+        if (nl == nullptr) {
+            break;
         }
+        line_count++;
+        scan = nl + 1;
     }
 
     u32 *line_starts = WC_ARENA_ARRAY(&mgr->arena, u32, line_count);
     line_starts[0] = 0;
     u32 li = 1;
-    for (usize i = 0; i < content_copy.len; i++) {
-        if (content_copy.data[i] == '\n') {
-            line_starts[li++] = (u32)(i + 1);
+    scan = content_copy.data;
+    while (scan < scan_end) {
+        const char *nl = (const char *)memchr(scan, '\n', (usize)(scan_end - scan));
+        if (nl == nullptr) {
+            break;
         }
+        line_starts[li++] = (u32)((nl - content_copy.data) + 1);
+        scan = nl + 1;
     }
 
     mgr->files[id] = (WcSourceFile){
@@ -148,6 +157,9 @@ void wc_diag_clear(WcDiagEngine *engine) {
 
 WcDiag *wc_diag_emit(WcDiagEngine *engine, WcDiagSeverity severity, const char *code, WcSpan span,
                      const char *fmt, ...) {
+    if (engine == nullptr) {
+        return nullptr;
+    }
     if (engine->count >= engine->cap) {
         usize new_cap = engine->cap == 0 ? 16 : engine->cap * 2;
         WcDiag *new_items = (WcDiag *)realloc(engine->items, new_cap * sizeof(WcDiag));
@@ -158,18 +170,23 @@ WcDiag *wc_diag_emit(WcDiagEngine *engine, WcDiagSeverity severity, const char *
         engine->cap = new_cap;
     }
 
+    char stack_buf[256];
     va_list args;
     va_start(args, fmt);
     va_list copy;
     va_copy(copy, args);
-    int n = vsnprintf(nullptr, 0, fmt, args);
+    int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, args);
     va_end(args);
 
     WcStr msg = WC_STR_EMPTY;
     if (n > 0) {
-        char *buf = (char *)wc_arena_alloc_aligned(&engine->arena, (usize)n + 1, 1);
-        vsnprintf(buf, (usize)n + 1, fmt, copy);
-        msg = (WcStr){.data = buf, .len = (usize)n};
+        if ((usize)n < sizeof(stack_buf)) {
+            msg = wc_arena_str_copy(&engine->arena, (WcStr){.data = stack_buf, .len = (usize)n});
+        } else {
+            char *buf = (char *)wc_arena_alloc_aligned(&engine->arena, (usize)n + 1, 1);
+            vsnprintf(buf, (usize)n + 1, fmt, copy);
+            msg = (WcStr){.data = buf, .len = (usize)n};
+        }
     }
     va_end(copy);
 
@@ -195,14 +212,14 @@ WcDiag *wc_diag_emit(WcDiagEngine *engine, WcDiagSeverity severity, const char *
 }
 
 void wc_diag_set_symbol(WcDiagEngine *engine, WcDiag *diag, WcStr symbol) {
-    if (diag != nullptr) {
+    if (engine != nullptr && diag != nullptr) {
         diag->symbol = wc_arena_str_copy(&engine->arena, symbol);
     }
 }
 
 void wc_diag_add_fixit(WcDiagEngine *engine, WcDiag *diag, const char *title,
                        const char *confidence, WcDiagEdit edit) {
-    if (diag == nullptr) {
+    if (engine == nullptr || diag == nullptr) {
         return;
     }
     WcDiagEdit *edits = WC_ARENA_NEW(&engine->arena, WcDiagEdit);
@@ -229,7 +246,7 @@ void wc_diag_add_fixit(WcDiagEngine *engine, WcDiag *diag, const char *title,
 }
 
 void wc_diag_add_related(WcDiagEngine *engine, WcDiag *diag, WcSpan span, const char *message) {
-    if (diag == nullptr) {
+    if (engine == nullptr || diag == nullptr) {
         return;
     }
     usize n = diag->related_count;
@@ -258,6 +275,9 @@ static const char *severity_str(WcDiagSeverity s) {
 }
 
 void wc_diag_render_human(const WcDiagEngine *engine, WcBuf *out) {
+    if (engine == nullptr || out == nullptr) {
+        return;
+    }
     for (usize i = 0; i < engine->count; i++) {
         const WcDiag *d = &engine->items[i];
         const WcSourceFile *f = wc_source_mgr_get(engine->sources, d->span.file_id);
@@ -270,20 +290,26 @@ void wc_diag_render_human(const WcDiagEngine *engine, WcBuf *out) {
                           loc.col);
             WcStr line = wc_source_file_line(f, loc.line);
             wc_buf_printf(out, "   |\n%4u | %.*s\n   | ", loc.line, (int)line.len, line.data);
-            for (u32 c = 1; c < loc.col; c++) {
-                wc_buf_push_char(out, ' ');
-            }
-            u32 len = d->span.end > d->span.start ? (d->span.end - d->span.start) : 1;
-            if (loc.col - 1 + len > line.len && line.len >= loc.col - 1) {
-                len = (u32)(line.len - (loc.col - 1));
-                if (len == 0) {
-                    len = 1;
+            usize col0 = loc.col > 0 ? (usize)(loc.col - 1) : 0;
+            usize caret_len =
+                d->span.end > d->span.start ? (usize)(d->span.end - d->span.start) : 1;
+            if (col0 >= line.len) {
+                caret_len = 1;
+            } else if (caret_len > line.len - col0) {
+                caret_len = line.len - col0;
+                if (caret_len == 0) {
+                    caret_len = 1;
                 }
             }
-            for (u32 k = 0; k < len; k++) {
-                wc_buf_push_char(out, '^');
+            wc_buf_reserve(out, col0 + caret_len + 1);
+            if (col0 > 0) {
+                memset(out->data + out->len, ' ', col0);
+                out->len += col0;
             }
-            wc_buf_push_char(out, '\n');
+            memset(out->data + out->len, '^', caret_len);
+            out->len += caret_len;
+            out->data[out->len++] = '\n';
+            out->data[out->len] = '\0';
         }
         for (usize j = 0; j < d->fixit_count; j++) {
             wc_buf_printf(out, "  help: %.*s\n", (int)d->fixits[j].title.len,
@@ -295,13 +321,16 @@ void wc_diag_render_human(const WcDiagEngine *engine, WcBuf *out) {
 static void render_span_json(const WcSourceMgr *sources, WcSpan span, WcBuf *out) {
     const WcSourceFile *f = wc_source_mgr_get(sources, span.file_id);
     WcLoc loc = wc_source_file_loc(f, span.start);
-    wc_buf_push_cstr(out, "{\"file\":");
+    wc_buf_push_bytes(out, "{\"file\":", 8);
     wc_buf_push_json_str(out, f != nullptr ? f->path : WC_STR_EMPTY);
     wc_buf_printf(out, ",\"start\":%u,\"end\":%u,\"line\":%u,\"col\":%u}", span.start, span.end,
                   loc.line, loc.col);
 }
 
 void wc_diag_render_json(const WcDiagEngine *engine, WcBuf *out) {
+    if (engine == nullptr || out == nullptr) {
+        return;
+    }
     wc_buf_push_char(out, '[');
     for (usize i = 0; i < engine->count; i++) {
         if (i > 0) {

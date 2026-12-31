@@ -245,6 +245,9 @@ typedef struct WcWirModule {
 WcWirModule *wc_wir_lower(WcSemaCtx *sema, WcSemModule *root_mod);
 void wc_wir_module_free(WcWirModule *mod);
 
+// Optimize a WIR module in-place (constant folding + dead block elimination).
+void wc_wir_optimize(WcWirModule *mod);
+
 // Verify all WIR invariants (SSA definitions, types, terminators, CFG bounds).
 bool wc_wir_verify(const WcWirModule *mod, WcDiagEngine *diags);
 

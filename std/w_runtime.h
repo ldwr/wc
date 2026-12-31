@@ -51,16 +51,29 @@ static inline bool w_str_contains(w_str hay, w_str needle) {
     return false;
 }
 
+// --- Branch Prediction & Cold Trap Hints ---
+#if defined(__GNUC__) || defined(__clang__)
+#define W_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define W_COLD __attribute__((cold))
+#else
+#define W_UNLIKELY(x) (x)
+#define W_COLD
+#endif
+
 // --- Traps & ReleaseSafe Overflow Checking ---
-[[noreturn]] static inline void w_trap(const char *msg) {
+[[noreturn]] static inline W_COLD void w_trap(const char *msg) {
     fprintf(stderr, "w runtime trap: %s\n", msg);
     abort();
 }
 
+[[noreturn]] static inline W_COLD void w_trap_oob(size_t idx, size_t len) {
+    fprintf(stderr, "w runtime trap: index %zu out of bounds (len %zu)\n", idx, len);
+    abort();
+}
+
 static inline size_t w_bounds_check(size_t idx, size_t len) {
-    if (idx >= len) {
-        fprintf(stderr, "w runtime trap: index %zu out of bounds (len %zu)\n", idx, len);
-        abort();
+    if (W_UNLIKELY(idx >= len)) {
+        w_trap_oob(idx, len);
     }
     return idx;
 }
@@ -68,17 +81,19 @@ static inline size_t w_bounds_check(size_t idx, size_t len) {
 #define W_DEF_SAFE_ARITH(SUFFIX, TYPE)                                                             \
     static inline TYPE w_add_##SUFFIX(TYPE a, TYPE b) {                                            \
         TYPE r;                                                                                    \
-        if (__builtin_add_overflow(a, b, &r)) w_trap("integer overflow on addition");              \
+        if (W_UNLIKELY(__builtin_add_overflow(a, b, &r))) w_trap("integer overflow on addition");  \
         return r;                                                                                  \
     }                                                                                              \
     static inline TYPE w_sub_##SUFFIX(TYPE a, TYPE b) {                                            \
         TYPE r;                                                                                    \
-        if (__builtin_sub_overflow(a, b, &r)) w_trap("integer overflow on subtraction");           \
+        if (W_UNLIKELY(__builtin_sub_overflow(a, b, &r)))                                          \
+            w_trap("integer overflow on subtraction");                                             \
         return r;                                                                                  \
     }                                                                                              \
     static inline TYPE w_mul_##SUFFIX(TYPE a, TYPE b) {                                            \
         TYPE r;                                                                                    \
-        if (__builtin_mul_overflow(a, b, &r)) w_trap("integer overflow on multiplication");        \
+        if (W_UNLIKELY(__builtin_mul_overflow(a, b, &r)))                                          \
+            w_trap("integer overflow on multiplication");                                          \
         return r;                                                                                  \
     }
 
@@ -164,7 +179,7 @@ static inline void *w_arena_alloc_cb(void *ctx, size_t size) {
     }
     size_t cap = aligned > 65536U ? aligned : 65536U;
     w_ArenaChunk *c = (w_ArenaChunk *)malloc(sizeof(w_ArenaChunk) + cap);
-    if (!c) w_trap("out of memory in Arena");
+    if (W_UNLIKELY(!c)) w_trap("out of memory in Arena");
     c->next = nullptr;
     c->cap = cap;
     c->used = aligned;
@@ -354,7 +369,7 @@ typedef struct w_eu_File_err {
 
 static inline w_eu_File_err w_fs_open(w_str path) {
     char *cpath = (char *)malloc(path.len + 1);
-    if (!cpath) w_trap("out of memory");
+    if (W_UNLIKELY(!cpath)) w_trap("out of memory");
     memcpy(cpath, path.ptr, path.len);
     cpath[path.len] = '\0';
     FILE *fp = fopen(cpath, "rb");
@@ -437,18 +452,30 @@ static inline void w_fmt_init(w_FmtBuf *b) {
 }
 
 static inline void w_fmt_push_bytes(w_FmtBuf *b, const void *p, size_t n) {
-    if (n == 0) return;
-    if (b->len + n + 1 > b->cap) {
-        size_t nc = b->cap * 2;
-        while (nc < b->len + n + 1) nc *= 2;
+    if (n == 0 || p == nullptr) return;
+    if (W_UNLIKELY(n > SIZE_MAX - b->len - 1)) w_trap("fmt buffer size overflow");
+    size_t needed = b->len + n + 1;
+    if (W_UNLIKELY(needed > b->cap)) {
+        size_t nc = b->cap >= W_FMT_INLINE_CAP ? b->cap : W_FMT_INLINE_CAP;
+        while (nc < needed) {
+            if (nc > SIZE_MAX / 2) {
+                nc = needed;
+                break;
+            }
+            nc *= 2;
+        }
         char *nb = (char *)malloc(nc);
-        if (!nb) w_trap("out of memory in fmt");
+        if (W_UNLIKELY(!nb)) w_trap("out of memory in fmt");
         if (b->len > 0) memcpy(nb, b->data, b->len);
+        memcpy(nb + b->len, p, n);
         free(b->slot->heap_buf);
         b->slot->heap_buf = nb;
         b->slot->heap_cap = nc;
         b->data = nb;
         b->cap = nc;
+        b->len += n;
+        b->data[b->len] = '\0';
+        return;
     }
     memcpy(b->data + b->len, p, n);
     b->len += n;
@@ -460,30 +487,54 @@ static inline void w_fmt_String(w_FmtBuf *b, w_String s) { w_fmt_push_bytes(b, s
 static inline void w_fmt_i64(w_FmtBuf *b, int64_t v) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%" PRId64, v);
-    if (n > 0) w_fmt_push_bytes(b, tmp, (size_t)n);
+    if (n > 0) {
+        size_t wn = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1;
+        w_fmt_push_bytes(b, tmp, wn);
+    }
 }
 static inline void w_fmt_u64(w_FmtBuf *b, uint64_t v) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%" PRIu64, v);
-    if (n > 0) w_fmt_push_bytes(b, tmp, (size_t)n);
+    if (n > 0) {
+        size_t wn = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1;
+        w_fmt_push_bytes(b, tmp, wn);
+    }
 }
 static inline void w_fmt_f64(w_FmtBuf *b, double v) {
     char tmp[64];
     int n = snprintf(tmp, sizeof(tmp), "%g", v);
-    if (n > 0) w_fmt_push_bytes(b, tmp, (size_t)n);
+    if (n > 0) {
+        size_t wn = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1;
+        w_fmt_push_bytes(b, tmp, wn);
+    }
 }
 static inline void w_fmt_bool(w_FmtBuf *b, bool v) {
     const char *s = v ? "true" : "false";
-    w_fmt_push_bytes(b, s, strlen(s));
+    w_fmt_push_bytes(b, s, v ? 4U : 5U);
 }
 static inline void w_fmt_char(w_FmtBuf *b, w_char c) {
     char tmp[4];
-    if (c < 0x80) {
+    if (c < 0x80U) {
         tmp[0] = (char)c;
-        w_fmt_push_bytes(b, tmp, 1);
+        w_fmt_push_bytes(b, tmp, 1U);
+    } else if (c < 0x800U) {
+        tmp[0] = (char)(0xC0U | (c >> 6));
+        tmp[1] = (char)(0x80U | (c & 0x3FU));
+        w_fmt_push_bytes(b, tmp, 2U);
+    } else if (c < 0x10000U) {
+        tmp[0] = (char)(0xE0U | (c >> 12));
+        tmp[1] = (char)(0x80U | ((c >> 6) & 0x3FU));
+        tmp[2] = (char)(0x80U | (c & 0x3FU));
+        w_fmt_push_bytes(b, tmp, 3U);
+    } else if (c <= 0x10FFFFU) {
+        tmp[0] = (char)(0xF0U | (c >> 18));
+        tmp[1] = (char)(0x80U | ((c >> 12) & 0x3FU));
+        tmp[2] = (char)(0x80U | ((c >> 6) & 0x3FU));
+        tmp[3] = (char)(0x80U | (c & 0x3FU));
+        w_fmt_push_bytes(b, tmp, 4U);
     } else {
-        int n = snprintf(tmp, sizeof(tmp), "?");
-        if (n > 0) w_fmt_push_bytes(b, tmp, (size_t)n);
+        tmp[0] = '?';
+        w_fmt_push_bytes(b, tmp, 1U);
     }
 }
 static inline void w_fmt_err(w_FmtBuf *b, w_Error e) {

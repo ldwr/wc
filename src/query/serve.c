@@ -5,6 +5,7 @@
 #include "parse/parser.h"
 #include "query/db.h"
 #include "sema/sema.h"
+#include "sema/sema_internal.h"
 
 typedef struct WcOpenDoc {
     char *uri; // file path (normalized without `file://`)
@@ -116,9 +117,17 @@ static bool extract_json_field_raw(WcStr obj, const char *field_name, WcStr *out
     return false;
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
 static bool unquote_json_str(WcStr raw, WcBuf *out) {
     wc_buf_clear(out);
     if (raw.len < 2 || raw.data[0] != '"' || raw.data[raw.len - 1] != '"') return false;
+    wc_buf_reserve(out, raw.len - 2);
     for (usize i = 1; i + 1 < raw.len; i++) {
         if (raw.data[i] == '\\' && i + 2 < raw.len) {
             i++;
@@ -126,8 +135,35 @@ static bool unquote_json_str(WcStr raw, WcBuf *out) {
             case 'n': wc_buf_push_char(out, '\n'); break;
             case 'r': wc_buf_push_char(out, '\r'); break;
             case 't': wc_buf_push_char(out, '\t'); break;
+            case 'b': wc_buf_push_char(out, '\b'); break;
+            case 'f': wc_buf_push_char(out, '\f'); break;
             case '"': wc_buf_push_char(out, '"'); break;
             case '\\': wc_buf_push_char(out, '\\'); break;
+            case '/': wc_buf_push_char(out, '/'); break;
+            case 'u':
+                if (i + 5 < raw.len) {
+                    int h0 = hex_val(raw.data[i + 1]);
+                    int h1 = hex_val(raw.data[i + 2]);
+                    int h2 = hex_val(raw.data[i + 3]);
+                    int h3 = hex_val(raw.data[i + 4]);
+                    if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                        u32 cp = (u32)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                        if (cp < 0x80) {
+                            wc_buf_push_char(out, (char)cp);
+                        } else if (cp < 0x800) {
+                            wc_buf_push_char(out, (char)(0xC0 | (cp >> 6)));
+                            wc_buf_push_char(out, (char)(0x80 | (cp & 0x3F)));
+                        } else {
+                            wc_buf_push_char(out, (char)(0xE0 | (cp >> 12)));
+                            wc_buf_push_char(out, (char)(0x80 | ((cp >> 6) & 0x3F)));
+                            wc_buf_push_char(out, (char)(0x80 | (cp & 0x3F)));
+                        }
+                        i += 4;
+                        break;
+                    }
+                }
+                wc_buf_push_char(out, 'u');
+                break;
             default: wc_buf_push_char(out, raw.data[i]); break;
             }
         } else {
@@ -153,6 +189,574 @@ static bool extract_json_u32(WcStr obj, const char *field_name, u32 *out) {
     }
     *out = (u32)v;
     return true;
+}
+
+// Supports both standard LSP `contentChanges: [{"text": "..."}]` and shorthand `"text": "..."`.
+static bool extract_did_change_text(WcStr params, WcBuf *out_text) {
+    WcStr changes_raw;
+    if (extract_json_field_raw(params, "contentChanges", &changes_raw) && changes_raw.len >= 2 &&
+        changes_raw.data[0] == '[') {
+        const char *p = changes_raw.data + 1;
+        const char *end = changes_raw.data + changes_raw.len;
+        bool found = false;
+        WcBuf tmp;
+        wc_buf_init(&tmp);
+        while (p < end) {
+            p = skip_ws_ptr(p, end);
+            if (p >= end || *p == ']') break;
+            const char *estart = p;
+            const char *eend = skip_json_value(p, end);
+            WcStr elem = {.data = estart, .len = (usize)(eend - estart)};
+            if (elem.len > 0 && elem.data[0] == '{' && extract_json_str(elem, "text", &tmp)) {
+                wc_buf_clear(out_text);
+                wc_buf_push_str(out_text, wc_buf_as_str(&tmp));
+                found = true;
+            }
+            p = skip_ws_ptr(eend, end);
+            if (p < end && *p == ',') p++;
+        }
+        wc_buf_free(&tmp);
+        if (found) return true;
+    }
+    return extract_json_str(params, "text", out_text);
+}
+
+static u32 resolve_request_offset(WcStr params, const WcSourceFile *sf) {
+    u32 offset = 0;
+    if (extract_json_u32(params, "offset", &offset)) {
+        if (sf != nullptr && offset > sf->content.len) offset = (u32)sf->content.len;
+        return offset;
+    }
+    if (sf == nullptr) return 0;
+
+    u32 line = 0;
+    u32 col = 0;
+    WcStr pos_obj;
+    if (extract_json_field_raw(params, "position", &pos_obj)) {
+        (void)extract_json_u32(pos_obj, "line", &line);
+        (void)extract_json_u32(pos_obj, "character", &col);
+        if (line < sf->line_count) {
+            offset = sf->line_starts[line] + col;
+        } else {
+            offset = (u32)sf->content.len;
+        }
+    } else if (extract_json_u32(params, "line", &line)) {
+        (void)extract_json_u32(params, "col", &col);
+        if (line > 0 && line <= sf->line_count) {
+            offset = sf->line_starts[line - 1] + (col > 0 ? col - 1 : 0);
+        } else if (line > sf->line_count) {
+            offset = (u32)sf->content.len;
+        }
+    }
+    if (offset > sf->content.len) offset = (u32)sf->content.len;
+    return offset;
+}
+
+static void format_file_uri(WcStr path, WcBuf *out) {
+    wc_buf_clear(out);
+    if (path.len >= 7 && memcmp(path.data, "file://", 7) == 0) {
+        wc_buf_push_str(out, path);
+        return;
+    }
+    if (path.len > 0 && path.data[0] == '/') {
+        wc_buf_push_cstr(out, "file://");
+    } else {
+        wc_buf_push_cstr(out, "file:///");
+    }
+    for (usize i = 0; i < path.len; i++) {
+        char ch = path.data[i];
+        wc_buf_push_char(out, ch == '\\' ? '/' : ch);
+    }
+}
+
+static void render_lsp_range(const WcSourceFile *sf, WcSpan span, WcBuf *out) {
+    WcLoc start_loc = wc_source_file_loc(sf, span.start);
+    u32 end_off = span.end >= span.start ? span.end : span.start;
+    WcLoc end_loc = wc_source_file_loc(sf, end_off);
+    u32 sl = start_loc.line > 0 ? start_loc.line - 1 : 0;
+    u32 sc = start_loc.col > 0 ? start_loc.col - 1 : 0;
+    u32 el = end_loc.line > 0 ? end_loc.line - 1 : 0;
+    u32 ec = end_loc.col > 0 ? end_loc.col - 1 : 0;
+    wc_buf_printf(out, "{\"start\":{\"line\":%u,\"character\":%u},\"end\":{\"line\":%u,\"character\":%u}}",
+                  sl, sc, el, ec);
+}
+
+// --- LSP Cursor Query (for `textDocument/definition` & `textDocument/hover`) ---
+
+typedef struct LocalBinding {
+    WcStr name;
+    WcSpan span;
+} LocalBinding;
+
+typedef struct CursorQuery {
+    const WcSemaCtx *sema;
+    const WcSemModule *mod;
+    u32 offset;
+
+    const WcSymbol *sym;
+    WcSpan sym_use_span;
+    bool has_local_def;
+    WcSpan local_def_span;
+
+    const WcExpr *best_expr;
+    WcSpan best_span;
+    WcSemType *best_type;
+    WcStr enclosing_symbol;
+
+    LocalBinding locals[128];
+    usize local_count;
+} CursorQuery;
+
+static bool cq_contains(WcSpan s, u32 off) {
+    return off >= s.start && off <= s.end;
+}
+
+static bool cq_is_narrower(bool has_cur, WcSpan cand, WcSpan cur) {
+    if (!has_cur) return true;
+    if (cand.end < cand.start || cur.end < cur.start) return false;
+    return (cand.end - cand.start) <= (cur.end - cur.start);
+}
+
+static void cq_push_local(CursorQuery *cq, WcStr name, WcSpan span) {
+    if (name.len > 0 && cq->local_count < 128) {
+        cq->locals[cq->local_count++] = (LocalBinding){.name = name, .span = span};
+    }
+}
+
+static bool cq_find_local(const CursorQuery *cq, WcStr name, WcSpan *out_span) {
+    for (usize i = cq->local_count; i > 0; i--) {
+        if (wc_str_eq(cq->locals[i - 1].name, name)) {
+            *out_span = cq->locals[i - 1].span;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cq_set_sym(CursorQuery *cq, const WcSymbol *sym, WcSpan use_span) {
+    if (sym == nullptr) return;
+    if (cq_is_narrower(cq->sym != nullptr, use_span, cq->sym_use_span)) {
+        cq->sym = sym;
+        cq->sym_use_span = use_span;
+        cq->has_local_def = false;
+    }
+}
+
+static void cq_walk_type(CursorQuery *cq, const WcType *t);
+static void cq_walk_expr(CursorQuery *cq, const WcExpr *e);
+static void cq_walk_block(CursorQuery *cq, const WcBlock *b);
+
+static void cq_walk_path(CursorQuery *cq, const WcPath *p, const WcSymbol *pre_resolved) {
+    if (!cq_contains(p->span, cq->offset)) return;
+    for (usize i = 0; i < p->generic_arg_count; i++) {
+        if (p->generic_args[i] != nullptr && cq_contains(p->generic_args[i]->span, cq->offset)) {
+            cq_walk_type(cq, p->generic_args[i]);
+            return;
+        }
+    }
+    if (pre_resolved != nullptr) {
+        cq_set_sym(cq, pre_resolved, p->span);
+        return;
+    }
+    WcSemType *enum_ty = nullptr;
+    WcSemVariant *variant = nullptr;
+    WcSymbol *sym = wc_sema_lookup_path((WcSemaCtx *)cq->sema, (WcSemModule *)cq->mod, p, &enum_ty,
+                                        &variant);
+    if (sym != nullptr) {
+        cq_set_sym(cq, sym, p->span);
+    } else if (enum_ty != nullptr && enum_ty->kind == WC_TY_ENUM &&
+               enum_ty->enm.def_id < cq->sema->def_count) {
+        cq_set_sym(cq, cq->sema->defs[enum_ty->enm.def_id], p->span);
+    } else if (p->segment_count == 1) {
+        WcSpan lspan;
+        if (cq_find_local(cq, p->segments[0], &lspan)) {
+            cq->sym = nullptr;
+            cq->has_local_def = true;
+            cq->local_def_span = lspan;
+            cq->sym_use_span = p->span;
+        }
+    }
+}
+
+static void cq_walk_type(CursorQuery *cq, const WcType *t) {
+    if (t == nullptr || !cq_contains(t->span, cq->offset)) return;
+    switch (t->kind) {
+    case WC_TYPE_PATH:
+        cq_walk_path(cq, &t->path, nullptr);
+        break;
+    case WC_TYPE_REF: cq_walk_type(cq, t->ref.inner); break;
+    case WC_TYPE_PTR: cq_walk_type(cq, t->ptr.inner); break;
+    case WC_TYPE_SLICE: cq_walk_type(cq, t->slice.elem); break;
+    case WC_TYPE_ARRAY:
+        cq_walk_expr(cq, t->array.len_expr);
+        cq_walk_type(cq, t->array.elem);
+        break;
+    case WC_TYPE_OPTION: cq_walk_type(cq, t->option.inner); break;
+    case WC_TYPE_ERROR_UNION:
+        cq_walk_type(cq, t->error_union.ok_type);
+        cq_walk_type(cq, t->error_union.err_type);
+        break;
+    case WC_TYPE_FN:
+        for (usize i = 0; i < t->fn_type.param_count; i++) cq_walk_type(cq, t->fn_type.params[i]);
+        cq_walk_type(cq, t->fn_type.ret_type);
+        break;
+    default: break;
+    }
+}
+
+static void cq_walk_pat(CursorQuery *cq, const WcPat *p) {
+    if (p == nullptr || !cq_contains(p->span, cq->offset)) return;
+    switch (p->kind) {
+    case WC_PAT_LITERAL: cq_walk_expr(cq, p->literal.expr); break;
+    case WC_PAT_PATH:
+        for (usize i = 0; i < p->path.arg_count; i++) {
+            if (p->path.args[i] != nullptr && cq_contains(p->path.args[i]->span, cq->offset)) {
+                cq_walk_pat(cq, p->path.args[i]);
+                return;
+            }
+        }
+        cq_walk_path(cq, &p->path.path, nullptr);
+        break;
+    case WC_PAT_RANGE:
+        cq_walk_expr(cq, p->range.start);
+        cq_walk_expr(cq, p->range.end);
+        break;
+    case WC_PAT_OR:
+        for (usize i = 0; i < p->or_pat.alt_count; i++) cq_walk_pat(cq, p->or_pat.alts[i]);
+        break;
+    default: break;
+    }
+}
+
+static void cq_walk_expr(CursorQuery *cq, const WcExpr *e) {
+    if (e == nullptr || !cq_contains(e->span, cq->offset)) return;
+
+    WcSemType *ty = wc_sema_get_expr_type(cq->sema, e);
+    if (cq_is_narrower(cq->best_expr != nullptr, e->span, cq->best_span)) {
+        cq->best_expr = e;
+        cq->best_span = e->span;
+        if (ty != nullptr) cq->best_type = ty;
+    }
+
+    switch (e->kind) {
+    case WC_EXPR_PATH:
+        cq_walk_path(cq, &e->path, wc_sema_get_expr_sym(cq->sema, e));
+        break;
+    case WC_EXPR_CALL: {
+        const WcExpr *callee = e->call.callee;
+        if (callee != nullptr && cq_contains(callee->span, cq->offset)) {
+            if (callee->kind == WC_EXPR_FIELD) {
+                if (callee->field.object != nullptr &&
+                    cq_contains(callee->field.object->span, cq->offset)) {
+                    cq_walk_expr(cq, callee->field.object);
+                } else {
+                    // Cursor is on `.method_name`
+                    const WcSymbol *msym = wc_sema_get_expr_sym(cq->sema, e);
+                    cq_set_sym(cq, msym, callee->span);
+                    cq->best_expr = callee;
+                    cq->best_span = callee->span;
+                    if (msym != nullptr && msym->type != nullptr) cq->best_type = msym->type;
+                }
+            } else if (callee->kind == WC_EXPR_PATH) {
+                const WcSymbol *csym = wc_sema_get_expr_sym(cq->sema, callee);
+                if (csym == nullptr) csym = wc_sema_get_expr_sym(cq->sema, e);
+                cq_walk_path(cq, &callee->path, csym);
+                cq->best_expr = callee;
+                cq->best_span = callee->span;
+                WcSemType *cty = wc_sema_get_expr_type(cq->sema, callee);
+                if (cty != nullptr) cq->best_type = cty;
+                else if (csym != nullptr && csym->type != nullptr) cq->best_type = csym->type;
+            } else {
+                cq_walk_expr(cq, callee);
+            }
+            return;
+        }
+        for (usize i = 0; i < e->call.arg_count; i++) {
+            cq_walk_expr(cq, e->call.args[i]);
+        }
+        break;
+    }
+    case WC_EXPR_STRUCT_LIT:
+        for (usize i = 0; i < e->struct_lit.field_count; i++) {
+            if (e->struct_lit.fields[i].value != nullptr &&
+                cq_contains(e->struct_lit.fields[i].value->span, cq->offset)) {
+                cq_walk_expr(cq, e->struct_lit.fields[i].value);
+                return;
+            }
+        }
+        cq_walk_path(cq, &e->struct_lit.path, wc_sema_get_expr_sym(cq->sema, e));
+        break;
+    case WC_EXPR_FIELD:
+        cq_walk_expr(cq, e->field.object);
+        break;
+    case WC_EXPR_INTERP_STR:
+        for (usize i = 0; i < e->interp.expr_count; i++) cq_walk_expr(cq, e->interp.exprs[i]);
+        break;
+    case WC_EXPR_OK:
+    case WC_EXPR_ERR:
+    case WC_EXPR_RETURN:
+    case WC_EXPR_BREAK:
+        cq_walk_expr(cq, e->result_val.value);
+        break;
+    case WC_EXPR_UNARY: cq_walk_expr(cq, e->unary.operand); break;
+    case WC_EXPR_BINARY:
+        cq_walk_expr(cq, e->binary.lhs);
+        cq_walk_expr(cq, e->binary.rhs);
+        break;
+    case WC_EXPR_INDEX:
+        cq_walk_expr(cq, e->index.object);
+        cq_walk_expr(cq, e->index.index);
+        break;
+    case WC_EXPR_TRY: cq_walk_expr(cq, e->try_expr.operand); break;
+    case WC_EXPR_CAST:
+        cq_walk_expr(cq, e->cast.expr);
+        cq_walk_type(cq, e->cast.target);
+        break;
+    case WC_EXPR_CATCH:
+        cq_walk_expr(cq, e->catch_expr.lhs);
+        cq_walk_expr(cq, e->catch_expr.fallback);
+        break;
+    case WC_EXPR_ARRAY_LIT:
+        for (usize i = 0; i < e->array_lit.elem_count; i++) cq_walk_expr(cq, e->array_lit.elems[i]);
+        break;
+    case WC_EXPR_GROUP: cq_walk_expr(cq, e->group.inner); break;
+    case WC_EXPR_BLOCK:
+    case WC_EXPR_UNSAFE_BLOCK:
+        cq_walk_block(cq, &e->block);
+        break;
+    case WC_EXPR_IF:
+        cq_walk_expr(cq, e->if_expr.cond);
+        cq_walk_block(cq, &e->if_expr.then_block);
+        cq_walk_expr(cq, e->if_expr.else_branch);
+        break;
+    case WC_EXPR_MATCH:
+        cq_walk_expr(cq, e->match_expr.scrutinee);
+        for (usize i = 0; i < e->match_expr.arm_count; i++) {
+            cq_walk_pat(cq, e->match_expr.arms[i].pat);
+            cq_walk_expr(cq, e->match_expr.arms[i].guard);
+            cq_walk_expr(cq, e->match_expr.arms[i].body);
+        }
+        break;
+    default: break;
+    }
+}
+
+static void cq_walk_block(CursorQuery *cq, const WcBlock *b) {
+    if (!cq_contains(b->span, cq->offset)) return;
+    usize saved_locals = cq->local_count;
+    for (usize i = 0; i < b->stmt_count; i++) {
+        const WcStmt *s = b->stmts[i];
+        if (cq_contains(s->span, cq->offset)) {
+            switch (s->kind) {
+            case WC_STMT_VAR:
+                cq_walk_type(cq, s->var_decl.type);
+                cq_walk_expr(cq, s->var_decl.init);
+                break;
+            case WC_STMT_CONST:
+                cq_walk_type(cq, s->const_decl.type);
+                cq_walk_expr(cq, s->const_decl.init);
+                break;
+            case WC_STMT_RETURN: cq_walk_expr(cq, s->ret.value); break;
+            case WC_STMT_DEFER:
+            case WC_STMT_ERRDEFER:
+                cq_walk_expr(cq, s->defer_stmt.body);
+                break;
+            case WC_STMT_WHILE:
+                cq_walk_expr(cq, s->while_stmt.cond);
+                cq_walk_block(cq, &s->while_stmt.body);
+                break;
+            case WC_STMT_FOR:
+                cq_walk_expr(cq, s->for_stmt.iter);
+                if (s->for_stmt.pat != nullptr && s->for_stmt.pat->kind == WC_PAT_BINDING) {
+                    cq_push_local(cq, s->for_stmt.pat->binding.name, s->for_stmt.pat->span);
+                }
+                cq_walk_block(cq, &s->for_stmt.body);
+                break;
+            case WC_STMT_LOOP: cq_walk_block(cq, &s->loop_stmt.body); break;
+            case WC_STMT_BREAK: cq_walk_expr(cq, s->break_stmt.value); break;
+            case WC_STMT_EXPR: cq_walk_expr(cq, s->expr_stmt.expr); break;
+            default: break;
+            }
+            break;
+        }
+        if (s->span.start <= cq->offset) {
+            if (s->kind == WC_STMT_VAR) {
+                cq_push_local(cq, s->var_decl.name, s->span);
+            } else if (s->kind == WC_STMT_CONST) {
+                cq_push_local(cq, s->const_decl.name, s->span);
+            }
+        }
+    }
+    cq->local_count = saved_locals;
+}
+
+static void cq_walk_fn_item(CursorQuery *cq, const WcItem *item, const WcSymbol *own_sym) {
+    cq->enclosing_symbol = item->fn_decl.name;
+    usize saved_locals = cq->local_count;
+    for (usize p = 0; p < item->fn_decl.param_count; p++) {
+        const WcParam *param = &item->fn_decl.params[p];
+        cq_walk_type(cq, param->type);
+        if (!param->is_self) {
+            cq_push_local(cq, param->name, param->span);
+        }
+    }
+    cq_walk_type(cq, item->fn_decl.ret_type);
+    if (item->fn_decl.has_body && cq_contains(item->fn_decl.body.span, cq->offset)) {
+        cq_walk_block(cq, &item->fn_decl.body);
+    } else if (cq->sym == nullptr && !cq->has_local_def && own_sym != nullptr) {
+        cq_set_sym(cq, own_sym, item->span);
+    }
+    cq->local_count = saved_locals;
+}
+
+static void run_cursor_query(CursorQuery *cq) {
+    if (cq->mod == nullptr || cq->mod->ast == nullptr) return;
+    for (usize i = 0; i < cq->mod->ast->item_count; i++) {
+        const WcItem *item = cq->mod->ast->items[i];
+        if (!cq_contains(item->span, cq->offset)) continue;
+        switch (item->kind) {
+        case WC_ITEM_FN: {
+            const WcSymbol *sym = wc_sema_find_in_module(cq->mod, item->fn_decl.name);
+            cq_walk_fn_item(cq, item, sym);
+            break;
+        }
+        case WC_ITEM_IMPL:
+            cq_walk_type(cq, item->impl_decl.trait_type);
+            cq_walk_type(cq, item->impl_decl.target_type);
+            for (usize j = 0; j < item->impl_decl.item_count; j++) {
+                const WcItem *m = item->impl_decl.items[j];
+                if (m->kind == WC_ITEM_FN && cq_contains(m->span, cq->offset)) {
+                    cq_walk_fn_item(cq, m, nullptr);
+                }
+            }
+            break;
+        case WC_ITEM_STRUCT:
+            for (usize f = 0; f < item->struct_decl.field_count; f++) {
+                cq_walk_type(cq, item->struct_decl.fields[f].type);
+            }
+            if (cq->sym == nullptr) {
+                cq_set_sym(cq, wc_sema_find_in_module(cq->mod, item->struct_decl.name), item->span);
+            }
+            break;
+        case WC_ITEM_ENUM:
+            for (usize v = 0; v < item->enum_decl.variant_count; v++) {
+                for (usize k = 0; k < item->enum_decl.variants[v].tuple_count; k++) {
+                    cq_walk_type(cq, item->enum_decl.variants[v].tuple_types[k]);
+                }
+            }
+            if (cq->sym == nullptr) {
+                cq_set_sym(cq, wc_sema_find_in_module(cq->mod, item->enum_decl.name), item->span);
+            }
+            break;
+        case WC_ITEM_TYPE_ALIAS:
+            cq_walk_type(cq, item->type_alias.target);
+            if (cq->sym == nullptr) {
+                cq_set_sym(cq, wc_sema_find_in_module(cq->mod, item->type_alias.name), item->span);
+            }
+            break;
+        case WC_ITEM_CONST:
+            cq_walk_type(cq, item->const_decl.type);
+            cq_walk_expr(cq, item->const_decl.init);
+            if (cq->sym == nullptr) {
+                cq_set_sym(cq, wc_sema_find_in_module(cq->mod, item->const_decl.name), item->span);
+            }
+            break;
+        case WC_ITEM_TEST:
+            cq->enclosing_symbol = item->test_decl.name;
+            cq_walk_block(cq, &item->test_decl.body);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static const char *sym_kind_label(WcSymKind k) {
+    switch (k) {
+    case WC_SYM_FN: return "fn";
+    case WC_SYM_STRUCT: return "struct";
+    case WC_SYM_ENUM: return "enum";
+    case WC_SYM_TRAIT: return "trait";
+    case WC_SYM_TYPE_ALIAS: return "type";
+    case WC_SYM_CONST: return "const";
+    case WC_SYM_MODULE: return "module";
+    }
+    return "symbol";
+}
+
+static void render_lsp_hover(const CursorQuery *cq, const WcSourceFile *sf, WcBuf *out) {
+    if (cq->sym == nullptr && (cq->best_expr == nullptr || cq->best_type == nullptr)) {
+        wc_buf_push_cstr(out, "null");
+        return;
+    }
+
+    WcBuf md;
+    wc_buf_init(&md);
+    wc_buf_push_cstr(&md, "```w\n");
+    if (cq->sym != nullptr) {
+        if (cq->sym->is_pub) wc_buf_push_cstr(&md, "pub ");
+        wc_buf_push_cstr(&md, sym_kind_label(cq->sym->kind));
+        wc_buf_push_char(&md, ' ');
+        if (cq->sym->qualified_name.len > 0) {
+            wc_buf_push_str(&md, cq->sym->qualified_name);
+        } else {
+            wc_buf_push_str(&md, cq->sym->name);
+        }
+        if (cq->sym->type != nullptr) {
+            wc_buf_push_cstr(&md, ": ");
+            wc_ty_format(cq->sym->type, &md);
+        }
+        wc_buf_push_cstr(&md, "\n```");
+        if (cq->sym->ast_item != nullptr && cq->sym->ast_item->doc.len > 0) {
+            wc_buf_push_cstr(&md, "\n\n");
+            wc_buf_push_str(&md, cq->sym->ast_item->doc);
+        }
+    } else {
+        wc_ty_format(cq->best_type, &md);
+        wc_buf_push_cstr(&md, "\n```\n\n");
+        wc_buf_push_cstr(&md, wc_ty_is_copy(cq->best_type) ? "*Copy type*" : "*Move type*");
+    }
+
+    wc_buf_push_cstr(out, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+    wc_buf_push_json_str(out, wc_buf_as_str(&md));
+    wc_buf_push_char(out, '}');
+    WcSpan rspan = cq->sym != nullptr ? cq->sym_use_span : cq->best_span;
+    if (sf != nullptr && rspan.end >= rspan.start) {
+        wc_buf_push_cstr(out, ",\"range\":");
+        render_lsp_range(sf, rspan, out);
+    }
+    wc_buf_push_char(out, '}');
+    wc_buf_free(&md);
+}
+
+static void render_lsp_definition(const CursorQuery *cq, const WcSourceMgr *sources,
+                                  const WcSourceFile *fallback_sf, WcBuf *out) {
+    WcSpan def_span = {0};
+    const WcSourceFile *def_sf = nullptr;
+
+    if (cq->sym != nullptr && !cq->sym->is_builtin) {
+        def_span = cq->sym->span;
+        def_sf = wc_source_mgr_get(sources, def_span.file_id);
+    } else if (cq->has_local_def) {
+        def_span = cq->local_def_span;
+        def_sf = wc_source_mgr_get(sources, def_span.file_id);
+        if (def_sf == nullptr) def_sf = fallback_sf;
+    }
+
+    if (def_sf == nullptr) {
+        wc_buf_push_cstr(out, "null");
+        return;
+    }
+
+    WcBuf uri;
+    wc_buf_init(&uri);
+    format_file_uri(def_sf->path, &uri);
+    wc_buf_push_cstr(out, "{\"uri\":");
+    wc_buf_push_json_str(out, wc_buf_as_str(&uri));
+    wc_buf_push_cstr(out, ",\"range\":");
+    render_lsp_range(def_sf, def_span, out);
+    wc_buf_push_char(out, '}');
+    wc_buf_free(&uri);
 }
 
 static const char *normalize_uri(const char *uri) {
@@ -323,7 +927,7 @@ bool wc_serve_handle_request(WcServeState *st, WcStr request_json, WcBuf *out_re
         wc_buf_init(&uri);
         wc_buf_init(&text);
         if (extract_json_field_raw(params, "textDocument", &td) &&
-            extract_json_str(td, "uri", &uri) && extract_json_str(params, "text", &text)) {
+            extract_json_str(td, "uri", &uri) && extract_did_change_text(params, &text)) {
             WcOpenDoc *doc = find_or_open_doc(st, wc_buf_cstr(&uri), text.data, text.len);
             if (doc) refresh_doc_baseline(doc);
         }
@@ -423,7 +1027,8 @@ bool wc_serve_handle_request(WcServeState *st, WcStr request_json, WcBuf *out_re
             wc_source_mgr_free(&sources);
         }
         wc_buf_free(&sym_buf);
-    } else if (strcmp(m, "wc/queryInspect") == 0 || strcmp(m, "textDocument/hover") == 0) {
+    } else if (strcmp(m, "wc/queryInspect") == 0 || strcmp(m, "textDocument/hover") == 0 ||
+               strcmp(m, "textDocument/definition") == 0) {
         WcOpenDoc *doc = find_or_open_doc(st, wc_buf_cstr(&file_buf), nullptr, 0);
         if (doc == nullptr) {
             write_rpc_err(id_raw, -32001, "could not open file", out_response);
@@ -433,22 +1038,7 @@ bool wc_serve_handle_request(WcServeState *st, WcStr request_json, WcBuf *out_re
             u32 fid = wc_source_mgr_add(&sources, wc_str_from_cstr(doc->uri),
                                         (WcStr){.data = doc->content, .len = doc->content_len});
             const WcSourceFile *sf = wc_source_mgr_get(&sources, fid);
-
-            u32 offset = 0;
-            if (!extract_json_u32(params, "offset", &offset)) {
-                u32 line = 0, col = 0;
-                WcStr pos_obj;
-                if (extract_json_field_raw(params, "position", &pos_obj)) {
-                    extract_json_u32(pos_obj, "line", &line);
-                    extract_json_u32(pos_obj, "character", &col);
-                    if (line < sf->line_count) offset = sf->line_starts[line] + col;
-                } else if (extract_json_u32(params, "line", &line)) {
-                    extract_json_u32(params, "col", &col);
-                    if (line > 0 && line <= sf->line_count) {
-                        offset = sf->line_starts[line - 1] + (col > 0 ? col - 1 : 0);
-                    }
-                }
-            }
+            u32 offset = resolve_request_offset(params, sf);
 
             WcArena arena;
             wc_arena_init(&arena, 64 * 1024);
@@ -461,7 +1051,17 @@ bool wc_serve_handle_request(WcServeState *st, WcStr request_json, WcBuf *out_re
 
             WcBuf res;
             wc_buf_init(&res);
-            wc_query_render_inspect_json(&sema, smod, &sources, offset, &res);
+            if (strcmp(m, "wc/queryInspect") == 0) {
+                wc_query_render_inspect_json(&sema, smod, &sources, offset, &res);
+            } else {
+                CursorQuery cq = {.sema = &sema, .mod = smod, .offset = offset};
+                run_cursor_query(&cq);
+                if (strcmp(m, "textDocument/hover") == 0) {
+                    render_lsp_hover(&cq, sf, &res);
+                } else {
+                    render_lsp_definition(&cq, &sources, sf, &res);
+                }
+            }
             write_rpc_ok(id_raw, wc_buf_as_str(&res), out_response);
 
             wc_buf_free(&res);
@@ -498,6 +1098,17 @@ bool wc_serve_handle_request(WcServeState *st, WcStr request_json, WcBuf *out_re
     return true;
 }
 
+static bool starts_with_ci(const char *s, const char *prefix) {
+    while (*prefix != '\0') {
+        char a = *s++;
+        char b = *prefix++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
 int wc_serve_stdio(void) {
     WcServeState *st = wc_serve_state_new();
     WcBuf line, payload, resp;
@@ -518,7 +1129,7 @@ int wc_serve_stdio(void) {
         bool lsp_framed = false;
         wc_buf_clear(&payload);
 
-        if (strncmp(wc_buf_cstr(&line), "Content-Length:", 15) == 0) {
+        if (starts_with_ci(wc_buf_cstr(&line), "Content-Length:")) {
             lsp_framed = true;
             usize clen = (usize)strtoull(wc_buf_cstr(&line) + 15, nullptr, 10);
             // Skip remaining headers until empty line
@@ -533,7 +1144,12 @@ int wc_serve_stdio(void) {
                 if (line.len == 0) break;
             }
             wc_buf_reserve(&payload, clen);
-            usize got = fread(payload.data, 1, clen, stdin);
+            usize got = 0;
+            while (got < clen) {
+                usize n = fread(payload.data + got, 1, clen - got, stdin);
+                if (n == 0) break;
+                got += n;
+            }
             payload.len = got;
             payload.data[got] = '\0';
         } else {
