@@ -30,6 +30,9 @@ add_library(wc_lib STATIC
     src/ir/wir_lower.c
     src/ir/wir_verify.c
     src/gen/c23.c
+    src/query/db.c
+    src/query/queries.c
+    src/query/serve.c
 )
 
 target_include_directories(wc_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

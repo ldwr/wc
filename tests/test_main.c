@@ -11,6 +11,8 @@
 #include "ir/wir.h"
 #include "lex/lexer.h"
 #include "parse/parser.h"
+#include "query/db.h"
+#include "query/serve.h"
 #include "sema/sema.h"
 
 static int g_tests_run = 0;
@@ -902,8 +904,228 @@ static void test_e2e_native_execution(void) {
         "mono_generics_fmt", 0, "i=1999 bi=20 bf=2.5"));
 }
 
+// --- Phase 4 Incremental Semantic DB, Impact & AI Query Tests ---
+
+static void test_query_db_and_cache_roundtrip(void) {
+    char path[512], cache_path[512];
+    snprintf(path, sizeof(path), "%s/tests/modules/main_ok.w", WC_SOURCE_DIR);
+    snprintf(cache_path, sizeof(cache_path), "%s/build/test_wc_cache_index.json", WC_SOURCE_DIR);
+
+    WcSourceMgr mgr;
+    wc_source_mgr_init(&mgr);
+    u32 fid = 0;
+    TEST_CHECK(wc_source_mgr_load(&mgr, path, &fid));
+
+    WcArena arena;
+    wc_arena_init(&arena, 64 * 1024);
+    WcDiagEngine diags;
+    wc_diag_init(&diags, &mgr);
+    WcModule *ast = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+    WcSemaCtx sema;
+    wc_sema_init(&sema, &mgr, &diags);
+    (void)wc_sema_check_module(&sema, ast);
+    TEST_CHECK(diags.error_count == 0);
+
+    WcQueryDb db;
+    wc_query_db_init(&db);
+    wc_query_db_build(&db, &sema);
+
+    const WcItemRecord *dbl = wc_query_db_find(&db, WC_STR_LIT("helper::doubleVal"));
+    const WcItemRecord *mn = wc_query_db_find(&db, WC_STR_LIT("main_ok::main"));
+    TEST_CHECK(dbl != nullptr && mn != nullptr);
+    TEST_CHECK(strlen(dbl->sig_hash) == 64 && strlen(dbl->body_hash) == 64);
+    // Forward dep: main_ok::main -> helper::doubleVal; Reverse dep: helper::doubleVal <- main_ok::main
+    TEST_CHECK(mn->dep_count >= 1);
+    TEST_CHECK(dbl->rdep_count >= 1);
+
+    // Save to cache & reload into fresh DB
+    TEST_CHECK(wc_query_db_save_cache(&db, cache_path));
+    WcQueryDb reloaded;
+    wc_query_db_init(&reloaded);
+    TEST_CHECK(wc_query_db_load_cache(&reloaded, cache_path));
+    TEST_CHECK(reloaded.item_count == db.item_count);
+
+    const WcItemRecord *dbl2 = wc_query_db_find(&reloaded, WC_STR_LIT("helper::doubleVal"));
+    TEST_CHECK(dbl2 != nullptr);
+    TEST_CHECK(strcmp(dbl->sig_hash, dbl2->sig_hash) == 0);
+    TEST_CHECK(strcmp(dbl->body_hash, dbl2->body_hash) == 0);
+    TEST_CHECK(dbl2->rdep_count == dbl->rdep_count);
+
+    remove(cache_path);
+    wc_query_db_free(&reloaded);
+    wc_query_db_free(&db);
+    wc_sema_free(&sema);
+    wc_diag_free(&diags);
+    wc_arena_free(&arena);
+    wc_source_mgr_free(&mgr);
+}
+
+static void test_query_impact_body_vs_interface(void) {
+    const char *base_src =
+        "fn leaf(x: i64) -> i64 { return x + 1 }\n"
+        "fn mid(x: i64) -> i64 { return leaf(x) * 2 }\n"
+        "fn top(x: i64) -> i64 { return mid(x) + 10 }\n"
+        "fn unrelated() -> i64 { return 99 }\n";
+
+    // Build baseline DB
+    WcSourceMgr mgr;
+    wc_source_mgr_init(&mgr);
+    u32 fid = wc_source_mgr_add(&mgr, WC_STR_LIT("proj.w"), wc_str_from_cstr(base_src));
+    WcArena arena;
+    wc_arena_init(&arena, 64 * 1024);
+    WcDiagEngine diags;
+    wc_diag_init(&diags, &mgr);
+    WcModule *ast = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+    WcSemaCtx sema;
+    wc_sema_init(&sema, &mgr, &diags);
+    (void)wc_sema_check_module(&sema, ast);
+    WcQueryDb base_db;
+    wc_query_db_init(&base_db);
+    wc_query_db_build(&base_db, &sema);
+
+    // Case 1: 1-line BODY-ONLY edit inside `leaf` -> SigHash unchanged, blast_radius EMPTY!
+    const char *body_edit =
+        "fn leaf(x: i64) -> i64 { return x + 42 }\n"
+        "fn mid(x: i64) -> i64 { return leaf(x) * 2 }\n"
+        "fn top(x: i64) -> i64 { return mid(x) + 10 }\n"
+        "fn unrelated() -> i64 { return 99 }\n";
+    WcBuf rep1;
+    wc_buf_init(&rep1);
+    bool ok1 = wc_query_speculative_impact(&base_db, "proj.w", wc_str_from_cstr(body_edit), &rep1);
+    TEST_CHECK(ok1);
+    TEST_CHECK(strstr(wc_buf_cstr(&rep1), "\"change\":\"body_only\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&rep1), "\"blast_radius\":[]") != nullptr);
+    wc_buf_free(&rep1);
+
+    // Case 2: 1-line INTERFACE edit changing `leaf(x: i64)` -> `leaf(x: i64, y: i64)`!
+    // Must detect interface_changed, transitive blast_radius [mid, top] (NOT unrelated), AND error W0207!
+    const char *sig_edit =
+        "fn leaf(x: i64, y: i64) -> i64 { return x + y }\n"
+        "fn mid(x: i64) -> i64 { return leaf(x) * 2 }\n"
+        "fn top(x: i64) -> i64 { return mid(x) + 10 }\n"
+        "fn unrelated() -> i64 { return 99 }\n";
+    WcBuf rep2;
+    wc_buf_init(&rep2);
+    bool ok2 = wc_query_speculative_impact(&base_db, "proj.w", wc_str_from_cstr(sig_edit), &rep2);
+    TEST_CHECK(!ok2);
+    TEST_CHECK(strstr(wc_buf_cstr(&rep2), "\"change\":\"interface_changed\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&rep2), "\"proj::mid\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&rep2), "\"proj::top\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&rep2), "\"proj::unrelated\"") == nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&rep2), "\"code\":\"W0207\"") != nullptr);
+    wc_buf_free(&rep2);
+
+    wc_query_db_free(&base_db);
+    wc_sema_free(&sema);
+    wc_diag_free(&diags);
+    wc_arena_free(&arena);
+    wc_source_mgr_free(&mgr);
+}
+
+static void test_query_symbol_slice_inspect_and_serve(void) {
+    const char *src =
+        "import std::io\n"
+        "import std::mem\n"
+        "/// Adds two numbers.\n"
+        "fn addPair(a: i64, b: i64) -> i64 { return a + b }\n"
+        "fn main() -> ! {\n"
+        "    var mut arena = mem::Arena::new()\n"
+        "    defer arena.free()\n"
+        "    var sum = addPair(10, 32)\n"
+        "    io::print(\"sum={sum}\")\n"
+        "    return ok\n"
+        "}\n";
+
+    WcSourceMgr mgr;
+    wc_source_mgr_init(&mgr);
+    u32 fid = wc_source_mgr_add(&mgr, WC_STR_LIT("app.w"), wc_str_from_cstr(src));
+    WcArena arena;
+    wc_arena_init(&arena, 64 * 1024);
+    WcDiagEngine diags;
+    wc_diag_init(&diags, &mgr);
+    WcModule *ast = wc_parse_file(&arena, wc_source_mgr_get(&mgr, fid), &diags);
+    WcSemaCtx sema;
+    wc_sema_init(&sema, &mgr, &diags);
+    WcSemModule *smod = wc_sema_check_module(&sema, ast);
+    WcQueryDb db;
+    wc_query_db_init(&db);
+    wc_query_db_build(&db, &sema);
+
+    // Symbol query
+    WcBuf sym_j;
+    wc_buf_init(&sym_j);
+    TEST_CHECK(wc_query_render_symbol_json(&db, WC_STR_LIT("addPair"), &sym_j));
+    TEST_CHECK(strstr(wc_buf_cstr(&sym_j), "\"doc\":\"Adds two numbers.\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&sym_j), "\"app::main\"") != nullptr);
+    wc_buf_free(&sym_j);
+
+    // Minimal semantic slice query
+    WcBuf sl_j;
+    wc_buf_init(&sl_j);
+    TEST_CHECK(wc_query_render_slice_json(&db, &mgr, WC_STR_LIT("main"), &sl_j));
+    TEST_CHECK(strstr(wc_buf_cstr(&sl_j), "\"dependencies\":[{\"id\":\"app::addPair\"") != nullptr);
+    wc_buf_free(&sl_j);
+
+    // Offset inspect query (inside `addPair(10, 32)` after `defer arena.free()`)
+    const char *call_pos = strstr(src, "addPair(10, 32)");
+    TEST_CHECK(call_pos != nullptr);
+    u32 off = (u32)(call_pos - src) + 8; // inside `10`
+    WcBuf ins_j;
+    wc_buf_init(&ins_j);
+    TEST_CHECK(wc_query_render_inspect_json(&sema, smod, &mgr, off, &ins_j));
+    TEST_CHECK(strstr(wc_buf_cstr(&ins_j), "\"enclosing_symbol\":\"main\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&ins_j), "\"type\":\"i64\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&ins_j), "defer arena.free()") != nullptr);
+    wc_buf_free(&ins_j);
+
+    // Persistent JSON-RPC 2.0 `wc serve` protocol test
+    WcServeState *srv = wc_serve_state_new();
+    WcBuf resp;
+    wc_buf_init(&resp);
+
+    TEST_CHECK(wc_serve_handle_request(
+        srv, WC_STR_LIT("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"),
+        &resp));
+    TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"wc/queryImpact\"") != nullptr);
+
+    // Open in-memory document via LSP didOpen
+    TEST_CHECK(wc_serve_handle_request(
+        srv,
+        WC_STR_LIT("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{"
+                   "\"textDocument\":{\"uri\":\"mem_test.w\",\"text\":"
+                   "\"fn foo(x: i64) -> i64 { return x + 1 }\\n"
+                   "fn bar() -> i64 { return foo(5) }\\n\"}}}"),
+        &resp));
+
+    // Speculative in-memory impact check via `wc/queryImpact`
+    TEST_CHECK(wc_serve_handle_request(
+        srv,
+        WC_STR_LIT("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wc/queryImpact\",\"params\":{"
+                   "\"file\":\"mem_test.w\",\"proposed_content\":"
+                   "\"fn foo(x: i64, y: i64) -> i64 { return x + y }\\n"
+                   "fn bar() -> i64 { return foo(5) }\\n\"}}"),
+        &resp));
+    TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"interface_changed\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"mem_test::bar\"") != nullptr);
+    TEST_CHECK(strstr(wc_buf_cstr(&resp), "\"W0207\"") != nullptr);
+
+    // Clean shutdown + exit
+    TEST_CHECK(wc_serve_handle_request(
+        srv, WC_STR_LIT("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}"), &resp));
+    TEST_CHECK(!wc_serve_handle_request(
+        srv, WC_STR_LIT("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"), &resp));
+
+    wc_buf_free(&resp);
+    wc_serve_state_free(srv);
+    wc_query_db_free(&db);
+    wc_sema_free(&sema);
+    wc_diag_free(&diags);
+    wc_arena_free(&arena);
+    wc_source_mgr_free(&mgr);
+}
+
 int main(void) {
-    printf("Running wc Phase 0, Phase 1, Phase 2 & Phase 3 tests...\n");
+    printf("Running wc Phase 0, Phase 1, Phase 2, Phase 3 & Phase 4 tests...\n");
     RUN_TEST(test_arena_basic);
     RUN_TEST(test_interner_basic);
     RUN_TEST(test_map_basic);
@@ -916,6 +1138,9 @@ int main(void) {
     RUN_TEST(test_sema_generics_and_mono);
     RUN_TEST(test_sema_ownership_and_safety_negatives);
     RUN_TEST(test_e2e_native_execution);
+    RUN_TEST(test_query_db_and_cache_roundtrip);
+    RUN_TEST(test_query_impact_body_vs_interface);
+    RUN_TEST(test_query_symbol_slice_inspect_and_serve);
 
     if (g_tests_failed > 0) {
         fprintf(stderr, "\nFAILED: %d failure(s) across %d test(s).\n", g_tests_failed, g_tests_run);

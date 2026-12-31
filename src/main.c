@@ -8,12 +8,18 @@
 #include "ir/wir.h"
 #include "lex/lexer.h"
 #include "parse/parser.h"
+#include "query/db.h"
+#include "query/serve.h"
 #include "sema/sema.h"
 
 #ifdef _WIN32
+#include <direct.h>
 #define WC_EXE_EXT ".exe"
+#define WC_MKDIR(p) _mkdir(p)
 #else
+#include <sys/stat.h>
 #define WC_EXE_EXT ""
+#define WC_MKDIR(p) mkdir((p), 0755)
 #endif
 
 static const char *get_std_dir(void) {
@@ -41,6 +47,12 @@ static void print_usage(void) {
     printf("  wc build   <file.w> [-o <output>] [--release | -O0..-O3]\n");
     printf("  wc run     <file.w> [--release | -O0..-O3]\n");
     printf("  wc test    <file.w> [--release | -O0..-O3]\n");
+    printf("  wc query   index   <file.w> [--cache <path>]\n");
+    printf("  wc query   symbol  <file.w> <DefName>\n");
+    printf("  wc query   slice   <file.w> <DefName>\n");
+    printf("  wc query   inspect <file.w> <offset | line:col>\n");
+    printf("  wc query   impact  <file.w> [--cache <path>] [--proposed <new.w>]\n");
+    printf("  wc serve   (persistent LSP + wc/agent JSON-RPC 2.0 server on stdio)\n");
 }
 
 static int cmd_lex(const char *path, bool json) {
@@ -426,6 +438,185 @@ static bool parse_cli_opts(int argc, char **argv, int start, CliOpts *o) {
     return true;
 }
 
+static int cmd_query(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "wc query: expected subcommand (index|symbol|slice|inspect|impact) and file\n");
+        return 1;
+    }
+    const char *sub = argv[2];
+    const char *file_path = nullptr;
+    const char *target_arg = nullptr;
+    const char *cache_path = ".wc-cache/index.json";
+    const char *proposed_path = nullptr;
+
+    for (int i = 3; i < argc; i++) {
+        const char *a = argv[i];
+        if ((strcmp(a, "--cache") == 0 || strcmp(a, "--cache-file") == 0) && i + 1 < argc) {
+            cache_path = argv[++i];
+        } else if ((strcmp(a, "--proposed") == 0 || strcmp(a, "--patch") == 0) && i + 1 < argc) {
+            proposed_path = argv[++i];
+        } else if (strcmp(a, "--format=json") == 0 || strcmp(a, "--json") == 0) {
+            continue;
+        } else if (a[0] == '-') {
+            fprintf(stderr, "wc query: unknown option '%s'\n", a);
+            return 1;
+        } else if (file_path == nullptr) {
+            file_path = a;
+        } else if (target_arg == nullptr) {
+            target_arg = a;
+        }
+    }
+
+    if (file_path == nullptr) {
+        fprintf(stderr, "wc query %s: missing input file\n", sub);
+        return 1;
+    }
+
+    // Handle `wc query impact`
+    if (strcmp(sub, "impact") == 0) {
+        WcQueryDb baseline;
+        wc_query_db_init(&baseline);
+        bool loaded_cache = false;
+
+        if (proposed_path != nullptr && !wc_query_db_load_cache(&baseline, cache_path)) {
+            // No cache on disk yet: build baseline from current `file_path`
+            WcSourceMgr b_src;
+            wc_source_mgr_init(&b_src);
+            u32 bfid = 0;
+            if (!wc_source_mgr_load(&b_src, file_path, &bfid)) {
+                fprintf(stderr, "wc query impact: failed to read '%s'\n", file_path);
+                wc_source_mgr_free(&b_src);
+                wc_query_db_free(&baseline);
+                return 1;
+            }
+            WcArena ba;
+            wc_arena_init(&ba, 64 * 1024);
+            WcDiagEngine bd;
+            wc_diag_init(&bd, &b_src);
+            WcModule *bast = wc_parse_file(&ba, wc_source_mgr_get(&b_src, bfid), &bd);
+            WcSemaCtx bs;
+            wc_sema_init(&bs, &b_src, &bd);
+            (void)wc_sema_check_module(&bs, bast);
+            wc_query_db_build(&baseline, &bs);
+            wc_sema_free(&bs);
+            wc_diag_free(&bd);
+            wc_arena_free(&ba);
+            wc_source_mgr_free(&b_src);
+            loaded_cache = true;
+        } else if (proposed_path == nullptr) {
+            loaded_cache = wc_query_db_load_cache(&baseline, cache_path);
+        } else {
+            loaded_cache = true;
+        }
+
+        const char *new_src_path = proposed_path != nullptr ? proposed_path : file_path;
+        char *new_data = nullptr;
+        usize new_len = 0;
+        if (!wc_read_file(new_src_path, &new_data, &new_len)) {
+            fprintf(stderr, "wc query impact: failed to read '%s'\n", new_src_path);
+            wc_query_db_free(&baseline);
+            return 1;
+        }
+
+        WcBuf out;
+        wc_buf_init(&out);
+        bool ok = wc_query_speculative_impact(&baseline, file_path,
+                                              (WcStr){.data = new_data, .len = new_len}, &out);
+        wc_buf_push_char(&out, '\n');
+        fwrite(out.data, 1, out.len, stdout);
+
+        free(new_data);
+        wc_buf_free(&out);
+        wc_query_db_free(&baseline);
+        (void)loaded_cache;
+        return ok ? 0 : 1;
+    }
+
+    // Load, parse, sema-check, and build DB for `index`, `symbol`, `slice`, `inspect`
+    WcSourceMgr sources;
+    wc_source_mgr_init(&sources);
+    u32 fid = 0;
+    if (!wc_source_mgr_load(&sources, file_path, &fid)) {
+        fprintf(stderr, "wc query: failed to read file '%s'\n", file_path);
+        wc_source_mgr_free(&sources);
+        return 1;
+    }
+    const WcSourceFile *sf = wc_source_mgr_get(&sources, fid);
+
+    WcArena ast_arena;
+    wc_arena_init(&ast_arena, 64 * 1024);
+    WcDiagEngine diags;
+    wc_diag_init(&diags, &sources);
+    WcModule *ast = wc_parse_file(&ast_arena, sf, &diags);
+    WcSemaCtx sema;
+    wc_sema_init(&sema, &sources, &diags);
+    WcSemModule *smod = wc_sema_check_module(&sema, ast);
+
+    WcQueryDb db;
+    wc_query_db_init(&db);
+    wc_query_db_build(&db, &sema);
+
+    WcBuf out;
+    wc_buf_init(&out);
+    int exit_code = 0;
+
+    if (strcmp(sub, "index") == 0) {
+        if (strncmp(cache_path, ".wc-cache/", 10) == 0 || strncmp(cache_path, ".wc-cache\\", 10) == 0) {
+            (void)WC_MKDIR(".wc-cache");
+        }
+        (void)wc_query_db_save_cache(&db, cache_path);
+        wc_query_render_index_json(&db, &out);
+    } else if (strcmp(sub, "symbol") == 0) {
+        if (target_arg == nullptr) {
+            fprintf(stderr, "wc query symbol: missing symbol name\n");
+            exit_code = 1;
+        } else if (!wc_query_render_symbol_json(&db, wc_str_from_cstr(target_arg), &out)) {
+            exit_code = 1;
+        }
+    } else if (strcmp(sub, "slice") == 0) {
+        if (target_arg == nullptr) {
+            fprintf(stderr, "wc query slice: missing symbol name\n");
+            exit_code = 1;
+        } else if (!wc_query_render_slice_json(&db, &sources, wc_str_from_cstr(target_arg), &out)) {
+            exit_code = 1;
+        }
+    } else if (strcmp(sub, "inspect") == 0) {
+        if (target_arg == nullptr) {
+            fprintf(stderr, "wc query inspect: missing byte offset or line:col\n");
+            exit_code = 1;
+        } else {
+            u32 offset = 0;
+            const char *colon = strchr(target_arg, ':');
+            if (colon != nullptr) {
+                u32 line = (u32)strtoul(target_arg, nullptr, 10);
+                u32 col = (u32)strtoul(colon + 1, nullptr, 10);
+                if (line > 0 && line <= sf->line_count) {
+                    offset = sf->line_starts[line - 1] + (col > 0 ? col - 1 : 0);
+                }
+            } else {
+                offset = (u32)strtoul(target_arg, nullptr, 10);
+            }
+            (void)wc_query_render_inspect_json(&sema, smod, &sources, offset, &out);
+        }
+    } else {
+        fprintf(stderr, "wc query: unknown subcommand '%s'\n", sub);
+        exit_code = 1;
+    }
+
+    if (out.len > 0) {
+        wc_buf_push_char(&out, '\n');
+        fwrite(out.data, 1, out.len, stdout);
+    }
+
+    wc_buf_free(&out);
+    wc_query_db_free(&db);
+    wc_sema_free(&sema);
+    wc_diag_free(&diags);
+    wc_arena_free(&ast_arena);
+    wc_source_mgr_free(&sources);
+    return exit_code;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         print_usage();
@@ -440,6 +631,12 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0 || strcmp(cmd, "help") == 0) {
         print_usage();
         return 0;
+    }
+    if (strcmp(cmd, "serve") == 0) {
+        return wc_serve_stdio();
+    }
+    if (strcmp(cmd, "query") == 0) {
+        return cmd_query(argc, argv);
     }
 
     CliOpts opts;
